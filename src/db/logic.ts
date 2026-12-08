@@ -214,7 +214,20 @@ export interface DayStatusInput {
   date: string;
   budget: number;
   completedTaskIds: ReadonlySet<number>;
+  /**
+   * Every completion date per task, anyone's — this is what the TASK is asked
+   * about: whether it's due, and how long it's been waiting. For a shared chore
+   * that means since anyone in the household did it.
+   */
   completedDatesByTask: ReadonlyMap<number, ReadonlySet<string>>;
+  /**
+   * Completion dates for this person's own work, for the measures that describe
+   * THEM: their streak and their recent count. Counting a housemate's turns at a
+   * shared chore would overstate what they themselves managed, the same way
+   * charging them for it would. Defaults to all completions when absent, which is
+   * the right answer for anyone not in a household.
+   */
+  ownCompletedDatesByTask?: ReadonlyMap<number, ReadonlySet<string>>;
   /**
    * Spoons actually logged today per task, which can be less than the task's cost
    * when only part of it got done. Falls back to the task's cost when absent, so a
@@ -262,6 +275,13 @@ export function buildDayStatus(input: DayStatusInput): DayStatus {
   const completedDatesFor = (task: Task) =>
     completedDatesByTask.get(task.id) ?? new Set<string>();
 
+  // Falls back to every completion rather than to nothing: without a household
+  // there's no distinction to draw, and a missing map must not zero every streak.
+  const ownCompletedDatesFor = (task: Task) =>
+    input.ownCompletedDatesByTask === undefined
+      ? completedDatesFor(task)
+      : input.ownCompletedDatesByTask.get(task.id) ?? new Set<string>();
+
   // Finished one-offs drop out entirely rather than appearing under "not scheduled".
   const tasks = input.tasks.filter(
     (task) => !isRetiredOneOff(task, completedDatesFor(task), date)
@@ -284,9 +304,9 @@ export function buildDayStatus(input: DayStatusInput): DayStatus {
     switch (task.scheduleType) {
       case "daily":
       case "weekdays":
-        return computeStreak(completedDatesFor(task), task.daysOfWeek, date);
+        return computeStreak(ownCompletedDatesFor(task), task.daysOfWeek, date);
       case "interval":
-        return computeOnTimeStreak(completedDatesFor(task), task.intervalDays, date);
+        return computeOnTimeStreak(ownCompletedDatesFor(task), task.intervalDays, date);
       case "once":
         // Nothing to be consecutive with.
         return 0;
@@ -330,7 +350,7 @@ export function buildDayStatus(input: DayStatusInput): DayStatus {
         spoonsSpentToday:
           completedToday && completedByOther === null ? spoonsSpentFor(task) : null,
         streak: streakFor(task),
-        recentCompletions: recentCompletionCount(completedDatesFor(task), date),
+        recentCompletions: recentCompletionCount(ownCompletedDatesFor(task), date),
         daysWaiting: due.daysWaiting,
       };
     });
@@ -345,7 +365,7 @@ export function buildDayStatus(input: DayStatusInput): DayStatus {
       scheduledToday: false,
       spoonsSpentToday: null,
       streak: streakFor(task),
-      recentCompletions: recentCompletionCount(completedDatesFor(task), date),
+      recentCompletions: recentCompletionCount(ownCompletedDatesFor(task), date),
       daysWaiting: due.daysWaiting,
     }));
 

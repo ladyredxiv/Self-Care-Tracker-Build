@@ -11,7 +11,8 @@ export const BACKUP_APP_ID = "spoons";
  * 2 added tasks.scheduleType and intervalDays; 3 added day_logs; 4 added
  * tasks.isEssential and allows a negative energyCost for restorative activities;
  * 5 added completions.spoonsSpent; 6 added tasks.icon; 7 added the household
- * table, tasks.householdId/sharedId and completions.completedBy.
+ * table (with its memberId), tasks.householdId/sharedId and the
+ * completions.completedBy/completedById pair.
  *
  * Older backups still restore: restoreSnapshot derives scheduleType from the old
  * isRecurring and daysOfWeek pair, and treats missing dayLogs and household as

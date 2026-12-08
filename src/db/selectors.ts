@@ -3,12 +3,13 @@
  * from here so there's exactly one place that decides what "today" looks like.
  */
 
-import { shiftDateString, weekDates } from "../utils/date";
+import { dateStringFromISO, shiftDateString, toDateString, weekDates } from "../utils/date";
 import { readSleepHours } from "../health";
 import { analyseSleep, SleepDay, SleepInsight } from "../utils/sleepInsight";
 import { SummaryInput, TaskSummaryLine } from "../utils/summaryReport";
 import {
   buildHouseholdShare,
+  HOUSEHOLD_SHARE_WINDOW_DAYS,
   HouseholdShareFile,
   MergeOutcome,
   planMerge,
@@ -26,6 +27,7 @@ import {
   getHousehold,
   getKnownSharedIds,
   getLoggedCostStats,
+  getOwnCompletedDatesByTask,
   getSharedCompletions,
   getSharedTasks,
   getSpoonsSpentForDate,
@@ -34,6 +36,7 @@ import {
   getCompletionsForDate,
   getEnergyByDate,
   getSetting,
+  leaveHousehold,
   markCheckedIn,
   materializeBudgetForDate,
   PROGRESS_STYLE_KEY,
@@ -92,6 +95,7 @@ export function loadDayStatus(date: string): DayStatus {
     budget: materializeBudgetForDate(date, getDefaultBudget()),
     completedTaskIds: new Set(getCompletionsForDate(date)),
     completedDatesByTask: getCompletedDatesByTask(),
+    ownCompletedDatesByTask: getOwnCompletedDatesByTask(),
     spoonsSpentByTask: getSpoonsSpentForDate(date),
     completedByOther: getCompletedByForDate(date),
   });
@@ -112,6 +116,7 @@ export function previewDayStatus(date: string): DayStatus {
     budget: getBudgetForDate(date) ?? getDefaultBudget(),
     completedTaskIds: new Set(getCompletionsForDate(date)),
     completedDatesByTask: getCompletedDatesByTask(),
+    ownCompletedDatesByTask: getOwnCompletedDatesByTask(),
     spoonsSpentByTask: getSpoonsSpentForDate(date),
     completedByOther: getCompletedByForDate(date),
   });
@@ -300,6 +305,9 @@ export function createHousehold(name: string, memberName: string): Household {
   const household: Household = {
     id: randomId(),
     name: name.trim() || "Our household",
+    // Opaque and separate from the display name, so a rename doesn't orphan this
+    // member's completions and two housemates sharing a name stay distinct.
+    memberId: randomId(),
     memberName: memberName.trim() || FALLBACK_MEMBER_NAME,
     createdAt: new Date().toISOString(),
   };
@@ -319,11 +327,21 @@ export function buildShareForHousehold(sharedAt: string): HouseholdShareFile | n
   const household = getHousehold();
   if (!household) return null;
 
+  const from = shiftDateString(
+    dateStringFromISO(sharedAt, toDateString(new Date())),
+    -(HOUSEHOLD_SHARE_WINDOW_DAYS - 1)
+  );
+
   return buildHouseholdShare({
     household: { id: household.id, name: household.name },
     sharedBy: household.memberName,
+    sharedById: household.memberId,
     tasks: getSharedTasks(household.id),
-    completions: getSharedCompletions(household.id, household.memberName),
+    completions: getSharedCompletions(
+      household.id,
+      { id: household.memberId, name: household.memberName },
+      from
+    ),
     sharedAt,
   });
 }
@@ -354,19 +372,42 @@ export function applyHouseholdShare(
   }
 
   const joined = current === null;
-  const me = current?.memberName ?? (memberName.trim() || FALLBACK_MEMBER_NAME);
-
-  if (joined) {
-    setHousehold({
+  const me: Household =
+    current ?? {
       id: file.household.id,
       name: file.household.name,
-      memberName: me,
+      memberId: randomId(),
+      memberName: memberName.trim() || FALLBACK_MEMBER_NAME,
       createdAt: new Date().toISOString(),
-    });
-  }
+    };
 
-  const plan = planMerge(file, { knownTaskIds: getKnownSharedIds(), memberName: me });
-  return { ok: true, joined, outcome: applyHouseholdMerge(file.household.id, plan) };
+  if (joined) setHousehold(me);
+
+  const plan = planMerge(file, { knownTaskIds: getKnownSharedIds(), memberId: me.memberId });
+
+  // A malformed file must not be able to take the screen down with it. The merge
+  // runs in one transaction, so a failure here has already rolled back and left
+  // the shared list exactly as it was; all that's left is to say so.
+  try {
+    return {
+      ok: true,
+      joined,
+      outcome: applyHouseholdMerge(file.household.id, plan, {
+        id: file.sharedById,
+        name: file.sharedBy,
+      }),
+    };
+  } catch (err) {
+    // Membership is written before the merge, so a failed join has to be undone
+    // too — otherwise someone is left in a household with none of its list.
+    if (joined) leaveHousehold();
+    return {
+      ok: false,
+      error: `Nothing was changed — that file couldn't be merged. ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    };
+  }
 }
 
 /** The shared list as rows, for the Household screen's summary. */

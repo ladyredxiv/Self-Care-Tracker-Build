@@ -55,7 +55,16 @@ export interface SharedCompletion {
   date: string; // YYYY-MM-DD
   completedAt: string;
   spoonsSpent: number | null;
-  /** Member who did it. Always named in the file, even for the sharer's own. */
+  /**
+   * Opaque, stable identity of the member who did it — NOT their name.
+   *
+   * This is what decides whether an incoming completion is the recipient's own
+   * work coming home from a round trip, and so whether it is charged to their
+   * budget. Names can't carry that: two housemates called Sam would each claim
+   * the other's chores, and silently lose or gain spoons for them.
+   */
+  completedById: string;
+  /** Their display name when the file was written, for showing on the row. */
   completedBy: string;
 }
 
@@ -66,6 +75,8 @@ export interface HouseholdShareFile {
   household: SharedHousehold;
   /** Who exported it, so a recipient can tell whose list they're being handed. */
   sharedBy: string;
+  /** The sharer's member id, which is what lets a rename be picked up. */
+  sharedById: string;
   tasks: SharedTask[];
   completions: SharedCompletion[];
 }
@@ -81,8 +92,8 @@ export type HouseholdParseResult =
 const ID_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
 
 /**
- * Opaque identifier for a household or a shared task. `random` is injectable so
- * tests get a deterministic id rather than asserting on randomness.
+ * Opaque identifier for a household, a member or a shared task. `random` is
+ * injectable so tests get a deterministic id rather than asserting on randomness.
  */
 export function randomId(length: number = 12, random: () => number = Math.random): string {
   let id = "";
@@ -92,9 +103,26 @@ export function randomId(length: number = 12, random: () => number = Math.random
   return id;
 }
 
+/**
+ * How far back a share file carries completions.
+ *
+ * The full history would grow without limit and have every member's file
+ * carrying every other member's past forever. Nothing downstream needs more than
+ * this: interval scheduling only wants the most recent completion, and the
+ * progress measures look back 30 days. A chore nobody has touched for longer than
+ * the window arrives looking never done, which still leaves it due — a recipient
+ * who joined today sees its waiting count start from their join rather than from
+ * whenever it was last actually done.
+ *
+ * Merging never deletes, so a windowed file can't retract history a recipient
+ * already holds.
+ */
+export const HOUSEHOLD_SHARE_WINDOW_DAYS = 120;
+
 export function buildHouseholdShare(input: {
   household: SharedHousehold;
   sharedBy: string;
+  sharedById: string;
   tasks: SharedTask[];
   completions: SharedCompletion[];
   sharedAt: string;
@@ -105,6 +133,7 @@ export function buildHouseholdShare(input: {
     sharedAt: input.sharedAt,
     household: input.household,
     sharedBy: input.sharedBy,
+    sharedById: input.sharedById,
     tasks: input.tasks,
     completions: input.completions,
   };
@@ -180,15 +209,23 @@ export function parseHouseholdShare(text: string): HouseholdParseResult {
   }
 
   const tasks: SharedTask[] = [];
+  const known = new Set<string>();
   for (const task of candidate.tasks) {
     const normalised = normaliseSharedTask(task);
     if (!normalised) {
       return { ok: false, error: "That household file contains a task with no id or name." };
     }
+    // A sharedId IS the task's identity, so a second claim on one is meaningless
+    // and, left in, would breach the unique index and roll the whole merge back.
+    // Keeping the first and dropping the rest degrades to a working sync, where
+    // rejecting the file would wedge the household with nothing anyone can fix.
+    if (known.has(normalised.sharedId)) continue;
+    known.add(normalised.sharedId);
     tasks.push(normalised);
   }
 
-  const known = new Set(tasks.map((t) => t.sharedId));
+  const sharedBy = typeof candidate.sharedBy === "string" ? candidate.sharedBy : "a housemate";
+
   const completions: SharedCompletion[] = [];
   for (const completion of candidate.completions) {
     const normalised = normaliseSharedCompletion(completion, known);
@@ -204,11 +241,25 @@ export function parseHouseholdShare(text: string): HouseholdParseResult {
       formatVersion: candidate.formatVersion,
       sharedAt: typeof candidate.sharedAt === "string" ? candidate.sharedAt : "",
       household: { id: household.id, name: household.name },
-      sharedBy: typeof candidate.sharedBy === "string" ? candidate.sharedBy : "a housemate",
+      sharedBy,
+      sharedById: memberIdFrom(candidate.sharedById, sharedBy),
       tasks,
       completions,
     },
   };
+}
+
+/**
+ * A member id, falling back to one derived from the display name.
+ *
+ * Only reachable from a file written before member ids existed or one edited by
+ * hand. The `name:` prefix can never collide with a generated id, so the fallback
+ * degrades to the old name-matching behaviour for those files instead of
+ * accidentally matching a real member.
+ */
+function memberIdFrom(raw: unknown, name: string): string {
+  if (typeof raw === "string" && raw.length > 0) return raw;
+  return `name:${name}`;
 }
 
 function normaliseSharedTask(raw: any): SharedTask | null {
@@ -249,15 +300,18 @@ function normaliseSharedCompletion(
   if (typeof raw?.sharedId !== "string" || !knownTaskIds.has(raw.sharedId)) return null;
   if (typeof raw?.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(raw.date)) return null;
 
+  const completedBy =
+    typeof raw.completedBy === "string" && raw.completedBy.trim().length > 0
+      ? raw.completedBy.trim()
+      : "a housemate";
+
   return {
     sharedId: raw.sharedId,
     date: raw.date,
     completedAt: typeof raw.completedAt === "string" ? raw.completedAt : raw.date,
     spoonsSpent: typeof raw.spoonsSpent === "number" ? raw.spoonsSpent : null,
-    completedBy:
-      typeof raw.completedBy === "string" && raw.completedBy.trim().length > 0
-        ? raw.completedBy.trim()
-        : "a housemate",
+    completedById: memberIdFrom(raw.completedById, completedBy),
+    completedBy,
   };
 }
 
@@ -269,8 +323,13 @@ export function describeHouseholdShare(file: HouseholdShareFile): string {
 }
 
 /** A completion ready to insert, with attribution resolved against this device. */
-export interface PlannedCompletion extends Omit<SharedCompletion, "completedBy"> {
-  /** Null once it turns out to be this device's own work. */
+export interface PlannedCompletion {
+  sharedId: string;
+  date: string;
+  completedAt: string;
+  spoonsSpent: number | null;
+  /** Both null together once it turns out to be this device's own work. */
+  completedById: string | null;
   completedBy: string | null;
 }
 
@@ -285,8 +344,11 @@ export interface MergePlan {
 export interface MergeContext {
   /** `sharedId`s of household tasks already on this device. */
   knownTaskIds: ReadonlySet<string>;
-  /** This device's member name, so its own work doesn't return as a housemate's. */
-  memberName: string;
+  /**
+   * This device's own member id, so its work doesn't return as a housemate's.
+   * Matched on the id and never on the name: see SharedCompletion.completedById.
+   */
+  memberId: string;
 }
 
 /**
@@ -311,13 +373,22 @@ export function planMerge(file: HouseholdShareFile, context: MergeContext): Merg
     else create.push(task);
   }
 
-  const completions = file.completions.map(({ completedBy, ...rest }) => ({
-    ...rest,
+  const completions: PlannedCompletion[] = file.completions.map((completion) => {
     // Our own completions come back to us on any round trip — through a housemate
     // who synced from us, say. Attributing those to "someone else" would hide
-    // them from our own spend, so they're claimed back here.
-    completedBy: completedBy === context.memberName ? null : completedBy,
-  }));
+    // them from our own spend, so they're claimed back here. On the member id,
+    // never the name: claiming a same-named housemate's chore would charge us
+    // spoons we never spent.
+    const ours = completion.completedById === context.memberId;
+    return {
+      sharedId: completion.sharedId,
+      date: completion.date,
+      completedAt: completion.completedAt,
+      spoonsSpent: completion.spoonsSpent,
+      completedById: ours ? null : completion.completedById,
+      completedBy: ours ? null : completion.completedBy,
+    };
+  });
 
   return { create, update, completions };
 }

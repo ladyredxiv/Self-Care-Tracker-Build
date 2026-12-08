@@ -34,12 +34,16 @@ function sharedTask(overrides: Partial<SharedTask> = {}): SharedTask {
   };
 }
 
+const SAM_ID = "sam-member-id";
+const ALEX_ID = "alex-member-id";
+
 function sharedCompletion(overrides: Partial<SharedCompletion> = {}): SharedCompletion {
   return {
     sharedId: "dishes",
     date: "2026-12-06",
     completedAt: "2026-12-06T18:00:00.000Z",
     spoonsSpent: 2,
+    completedById: SAM_ID,
     completedBy: "Sam",
     ...overrides,
   };
@@ -50,6 +54,7 @@ function shareFile(overrides: Partial<HouseholdShareFile> = {}): HouseholdShareF
     ...buildHouseholdShare({
       household: { id: "house1", name: "Flat 3" },
       sharedBy: "Sam",
+      sharedById: SAM_ID,
       tasks: [sharedTask()],
       completions: [sharedCompletion()],
       sharedAt: SHARED_AT,
@@ -188,6 +193,59 @@ describe("parseHouseholdShare tolerates survivable gaps", () => {
     assert.equal(result.file.tasks[0].energyCost, 0);
   });
 
+  it("keeps only the first task claiming a sharedId", () => {
+    // A sharedId is the task's identity, so a duplicate is meaningless — and left
+    // in, both would reach a plain INSERT against the unique index and roll the
+    // whole merge back.
+    const result = parseHouseholdShare(
+      serializeHouseholdShare(
+        shareFile({
+          tasks: [
+            sharedTask({ sharedId: "dup", name: "First" }),
+            sharedTask({ sharedId: "dup", name: "Second" }),
+          ],
+          completions: [],
+        })
+      )
+    );
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.deepEqual(result.file.tasks.map((t) => t.name), ["First"]);
+  });
+
+  it("keeps completions belonging to a deduplicated task", () => {
+    const result = parseHouseholdShare(
+      serializeHouseholdShare(
+        shareFile({
+          tasks: [sharedTask({ sharedId: "dup" }), sharedTask({ sharedId: "dup" })],
+          completions: [sharedCompletion({ sharedId: "dup" })],
+        })
+      )
+    );
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(result.file.completions.length, 1);
+  });
+
+  it("derives a member id for a file written without one", () => {
+    const raw = JSON.stringify({
+      app: "spoons-household",
+      formatVersion: 1,
+      sharedAt: SHARED_AT,
+      household: { id: "house1", name: "Flat 3" },
+      sharedBy: "Sam",
+      tasks: [sharedTask()],
+      completions: [{ sharedId: "dishes", date: "2026-12-06", completedBy: "Sam" }],
+    });
+    const result = parseHouseholdShare(raw);
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    // Prefixed so it can never collide with a generated id and be mistaken for a
+    // real member: the fallback degrades to name matching, nothing worse.
+    assert.equal(result.file.sharedById, "name:Sam");
+    assert.equal(result.file.completions[0].completedById, "name:Sam");
+  });
+
   it("drops out-of-range weekdays", () => {
     const result = parseHouseholdShare(
       serializeHouseholdShare(
@@ -203,9 +261,9 @@ describe("parseHouseholdShare tolerates survivable gaps", () => {
 });
 
 describe("planMerge", () => {
-  const context = (known: string[], memberName = "Alex") => ({
+  const context = (known: string[], memberId = ALEX_ID) => ({
     knownTaskIds: new Set(known),
-    memberName,
+    memberId,
   });
 
   it("creates shared tasks this device hasn't seen", () => {
@@ -232,15 +290,41 @@ describe("planMerge", () => {
   it("keeps a housemate's completion attributed to them", () => {
     const plan = planMerge(shareFile(), context(["dishes"]));
     assert.deepEqual(plan.completions.map((c) => c.completedBy), ["Sam"]);
+    assert.deepEqual(plan.completions.map((c) => c.completedById), [SAM_ID]);
   });
 
   it("claims back our own completions coming home from a round trip", () => {
     const plan = planMerge(
-      shareFile({ completions: [sharedCompletion({ completedBy: "Alex" })] }),
-      context(["dishes"], "Alex")
+      shareFile({ completions: [sharedCompletion({ completedById: ALEX_ID })] }),
+      context(["dishes"], ALEX_ID)
     );
-    // Null is what marks a completion as this device's own, and so as something
-    // that counts towards its spend.
+    // Null on both is what marks a completion as this device's own, and so as
+    // something that counts towards its spend.
+    assert.deepEqual(plan.completions.map((c) => c.completedBy), [null]);
+    assert.deepEqual(plan.completions.map((c) => c.completedById), [null]);
+  });
+
+  it("does not claim a same-named housemate's completion as our own", () => {
+    // Two people called Sam. Matching on the name would turn the other Sam's
+    // chore into this one's own work and quietly charge them for it.
+    const plan = planMerge(
+      shareFile({
+        sharedBy: "Sam",
+        sharedById: SAM_ID,
+        completions: [sharedCompletion({ completedById: SAM_ID, completedBy: "Sam" })],
+      }),
+      context(["dishes"], "the-other-sam")
+    );
+    assert.deepEqual(plan.completions.map((c) => c.completedBy), ["Sam"]);
+    assert.deepEqual(plan.completions.map((c) => c.completedById), [SAM_ID]);
+  });
+
+  it("still claims our own work back after we have renamed ourselves", () => {
+    // The file holds the name we had when they synced; the id is what persists.
+    const plan = planMerge(
+      shareFile({ completions: [sharedCompletion({ completedById: ALEX_ID, completedBy: "Al" })] }),
+      context(["dishes"], ALEX_ID)
+    );
     assert.deepEqual(plan.completions.map((c) => c.completedBy), [null]);
   });
 

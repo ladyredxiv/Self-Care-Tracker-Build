@@ -67,14 +67,19 @@ export interface Completion {
    */
   spoonsSpent: number | null;
   /**
-   * The household member this completion came in from, or null when it was this
-   * device's own user.
+   * Display name of the household member this completion came in from, or null
+   * when it was this device's own user.
    *
    * Null is the load-bearing case: it's what separates "I did this, charge it to my
    * budget" from "a housemate did this, so the task is done but it cost me nothing".
-   * Every query that reports personal spend filters on it.
+   * Every query that reports personal spend or progress filters on it.
    */
   completedBy: string | null;
+  /**
+   * That member's opaque id, null exactly when `completedBy` is. Attribution is
+   * matched on this rather than the name, which isn't unique and can change.
+   */
+  completedById: string | null;
 }
 
 /**
@@ -88,6 +93,15 @@ export interface Household {
   /** Shared across every member's device; generated once by whoever created it. */
   id: string;
   name: string;
+  /**
+   * This device's own opaque identity within the household.
+   *
+   * Separate from the display name on purpose, and the only thing attribution is
+   * ever decided on: names aren't unique, so matching on one would have two
+   * housemates called Sam each claim the other's chores — and charge themselves
+   * spoons they never spent. It also survives a rename.
+   */
+  memberId: string;
   /** How this device's completions are labelled for the rest of the household. */
   memberName: string;
   createdAt: string;

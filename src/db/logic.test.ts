@@ -508,6 +508,59 @@ describe("buildDayStatus with shared household tasks", () => {
     assert.equal(status.spent, 4);
     assert.equal(status.tasks[0].completedByOther, null);
   });
+
+  it("counts only your own turns in your streak and recent count", () => {
+    // The household did it four days running; you did two of them. "4 in a row"
+    // would credit you with a housemate's turns.
+    const everyones = new Set([FRIDAY, "2026-09-24", "2026-09-23", "2026-09-22"]);
+    const mine = new Set([FRIDAY, "2026-09-24"]);
+    const status = buildDayStatus({
+      tasks: [sharedTask(1, 2)],
+      date: FRIDAY,
+      budget: 10,
+      completedTaskIds: new Set([1]),
+      completedDatesByTask: new Map([[1, everyones]]),
+      ownCompletedDatesByTask: new Map([[1, mine]]),
+    });
+    assert.equal(status.tasks[0].streak, 2);
+    assert.equal(status.tasks[0].recentCompletions, 2);
+  });
+
+  it("still measures the shared interval from everyone's completions", () => {
+    // Same split, but the task's own schedule follows the household: Sam did it
+    // yesterday on an every-2-days chore, so it isn't due again today.
+    const status = buildDayStatus({
+      tasks: [
+        makeTask({
+          id: 1,
+          householdId: "house1",
+          sharedId: "shared-1",
+          scheduleType: "interval",
+          intervalDays: 2,
+        }),
+      ],
+      date: FRIDAY,
+      budget: 10,
+      completedTaskIds: new Set(),
+      completedDatesByTask: new Map([[1, new Set(["2026-09-24"])]]),
+      ownCompletedDatesByTask: new Map(),
+    });
+    assert.equal(status.tasks[0].scheduledToday, false);
+    assert.equal(status.tasks[0].streak, 0);
+  });
+
+  it("falls back to every completion when no own-work map is given", () => {
+    // Anyone not in a household has no distinction to draw, and a missing map
+    // must not silently zero their streaks.
+    const status = buildDayStatus({
+      tasks: [makeTask({ id: 1 })],
+      date: FRIDAY,
+      budget: 10,
+      completedTaskIds: new Set([1]),
+      completedDatesByTask: new Map([[1, new Set([FRIDAY, "2026-09-24"])]]),
+    });
+    assert.equal(status.tasks[0].streak, 2);
+  });
 });
 
 describe("suggestCostAdjustments", () => {

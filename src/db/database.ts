@@ -70,6 +70,7 @@ export function initDatabase() {
     CREATE TABLE IF NOT EXISTS household (
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL,
+      memberId TEXT NOT NULL,
       memberName TEXT NOT NULL,
       createdAt TEXT NOT NULL
     );
@@ -83,6 +84,8 @@ export function initDatabase() {
   ensureColumn("tasks", "householdId", "TEXT");
   ensureColumn("tasks", "sharedId", "TEXT");
   ensureColumn("completions", "completedBy", "TEXT");
+  ensureColumn("completions", "completedById", "TEXT");
+  ensureMemberId();
   migrateCompletionSpoons();
   migrateToScheduleTypes();
   enforceOneCompletionPerTaskPerDay();
@@ -91,6 +94,21 @@ export function initDatabase() {
   // NULLs are distinct in a SQLite unique index, so personal tasks (sharedId NULL)
   // are unaffected while a shared task can only ever land once per device.
   db.execSync(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_sharedId ON tasks (sharedId)`);
+}
+
+/**
+ * Gives an existing membership row an opaque member id.
+ *
+ * Only reachable from a build of this feature that predates member ids, where
+ * identity was the display name — which let two housemates with the same name
+ * claim each other's completions. A membership can't be left without one, since
+ * it's what every attribution decision is made on.
+ */
+function ensureMemberId() {
+  if (!ensureColumn("household", "memberId", "TEXT")) return;
+  db.runSync(`UPDATE household SET memberId = ? WHERE memberId IS NULL OR memberId = ''`, [
+    randomId(),
+  ]);
 }
 
 /**
@@ -307,10 +325,11 @@ function rowToTask(row: any): Task {
  * Restricts a completions query to this device's own work.
  *
  * `completedBy` is NULL for everything the person using this phone did, and names
- * a housemate for anything that arrived in a household sync. Personal spend,
- * averages and cost calibration must all count only the former — a housemate
- * doing the washing up doesn't come out of your day, even though it does mark the
- * task done for both of you.
+ * a housemate for anything that arrived in a household sync — paired with a
+ * `completedById`, which is the opaque identity the matching is actually done on.
+ * Personal spend, averages, progress and cost calibration must all count only
+ * the former: a housemate doing the washing up doesn't come out of your day, even
+ * though it does mark the task done for both of you.
  */
 const MINE_ONLY = `completions.completedBy IS NULL`;
 
@@ -390,17 +409,39 @@ export function getCompletionsForDate(date: string): number[] {
 }
 
 /**
- * Every completion date, grouped by task, for streak calculation.
+ * Every completion date, grouped by task — anyone's, including a housemate's.
  *
- * Deliberately NOT restricted to this device's own work: for a shared task,
- * "how long since this was last done" means since anyone in the household did it,
- * which is the whole point of putting a chore on the household list.
+ * This answers questions about the TASK: whether it's due, how long it's been
+ * waiting, whether a reminder should still fire. For a shared chore "how long
+ * since this was last done" means since anyone in the household did it, which is
+ * the whole point of putting it on the household list.
+ *
+ * Questions about the PERSON — their streak, their count over the last 30 days —
+ * take getOwnCompletedDatesByTask instead. That split is the rule: anything
+ * describing you counts only your own work; anything describing the task counts
+ * everyone's.
  *
  * Loading the whole table at once keeps this a single query instead of one per
  * task; a personal tracker's completion history stays small.
  */
 export function getCompletedDatesByTask(): Map<number, Set<string>> {
-  const rows = db.getAllSync<any>(`SELECT taskId, date FROM completions`);
+  return groupDatesByTask(db.getAllSync<any>(`SELECT taskId, date FROM completions`));
+}
+
+/**
+ * Completion dates for this device's own work only, for the progress measures.
+ *
+ * A streak or a "12× in 30d" on a shared row describes the person looking at it,
+ * so counting a housemate's turns would overstate what they themselves managed —
+ * the same reason a housemate's chore stays out of their spend.
+ */
+export function getOwnCompletedDatesByTask(): Map<number, Set<string>> {
+  return groupDatesByTask(
+    db.getAllSync<any>(`SELECT taskId, date FROM completions WHERE ${MINE_ONLY}`)
+  );
+}
+
+function groupDatesByTask(rows: any[]): Map<number, Set<string>> {
   const byTask = new Map<number, Set<string>>();
   for (const row of rows) {
     let dates = byTask.get(row.taskId);
@@ -587,13 +628,25 @@ export function setHousehold(household: Household) {
   db.withTransactionSync(() => {
     db.runSync(`DELETE FROM household`);
     db.runSync(
-      `INSERT INTO household (id, name, memberName, createdAt) VALUES (?, ?, ?, ?)`,
-      [household.id, household.name, household.memberName, household.createdAt]
+      `INSERT INTO household (id, name, memberId, memberName, createdAt) VALUES (?, ?, ?, ?, ?)`,
+      [
+        household.id,
+        household.name,
+        household.memberId,
+        household.memberName,
+        household.createdAt,
+      ]
     );
   });
 }
 
-/** Renames the household, or changes how this device's completions are labelled. */
+/**
+ * Renames the household, or changes how this device's completions are labelled.
+ *
+ * The member id is deliberately not touched: it's this device's identity within
+ * the household, and changing it would make every completion already recorded
+ * elsewhere look like a stranger's.
+ */
 export function updateHousehold(fields: { name?: string; memberName?: string }) {
   if (fields.name !== undefined) {
     db.runSync(`UPDATE household SET name = ?`, [fields.name]);
@@ -624,6 +677,7 @@ function rowToHousehold(row: any): Household {
   return {
     id: row.id,
     name: row.name,
+    memberId: row.memberId,
     memberName: row.memberName,
     createdAt: row.createdAt,
   };
@@ -653,33 +707,37 @@ export function getSharedTasks(householdId: string): SharedTask[] {
 }
 
 /**
- * Every completion of the household's shared tasks, attributed for export.
+ * Completions of the household's shared tasks since `fromDate`, attributed for
+ * export. See HOUSEHOLD_SHARE_WINDOW_DAYS for why the range is bounded.
  *
- * This device's own completions carry a NULL `completedBy` locally, so they're
- * stamped with the member's name on the way out — otherwise they'd arrive on a
- * housemate's phone looking like that housemate's own work and be charged to
- * their budget.
+ * This device's own completions carry a NULL `completedBy`/`completedById`
+ * locally, so they're stamped with the member's own identity on the way out —
+ * otherwise they'd arrive on a housemate's phone looking like that housemate's
+ * own work and be charged to their budget.
  */
 export function getSharedCompletions(
   householdId: string,
-  memberName: string
+  member: { id: string; name: string },
+  fromDate: string
 ): SharedCompletion[] {
   const rows = db.getAllSync<any>(
     `SELECT tasks.sharedId as sharedId, completions.date as date,
             completions.completedAt as completedAt, completions.spoonsSpent as spoonsSpent,
-            completions.completedBy as completedBy
+            completions.completedBy as completedBy,
+            completions.completedById as completedById
      FROM completions
      JOIN tasks ON tasks.id = completions.taskId
-     WHERE tasks.householdId = ? AND tasks.sharedId IS NOT NULL
+     WHERE tasks.householdId = ? AND tasks.sharedId IS NOT NULL AND completions.date >= ?
      ORDER BY completions.date`,
-    [householdId]
+    [householdId, fromDate]
   );
   return rows.map((row) => ({
     sharedId: row.sharedId,
     date: row.date,
     completedAt: row.completedAt,
     spoonsSpent: typeof row.spoonsSpent === "number" ? row.spoonsSpent : null,
-    completedBy: typeof row.completedBy === "string" ? row.completedBy : memberName,
+    completedById: typeof row.completedById === "string" ? row.completedById : member.id,
+    completedBy: typeof row.completedBy === "string" ? row.completedBy : member.name,
   }));
 }
 
@@ -697,12 +755,24 @@ export function getKnownSharedIds(): Set<string> {
  * task-per-day index drops anything already recorded, and calling those new would
  * overstate every sync.
  */
-export function applyHouseholdMerge(householdId: string, plan: MergePlan): MergeOutcome {
+export function applyHouseholdMerge(
+  householdId: string,
+  plan: MergePlan,
+  sharer: { id: string; name: string }
+): MergeOutcome {
   let completionsAdded = 0;
 
   db.withTransactionSync(() => {
     for (const task of plan.create) insertSharedTask(householdId, task);
     for (const task of plan.update) updateSharedTask(task);
+
+    // Every row in the file that is the sharer's own carries their current name,
+    // so this is the moment their rename can be picked up on the work we already
+    // hold. Keyed on the member id, which is exactly what survives a rename.
+    db.runSync(`UPDATE completions SET completedBy = ? WHERE completedById = ?`, [
+      sharer.name,
+      sharer.id,
+    ]);
 
     for (const completion of plan.completions) {
       const row = db.getFirstSync<any>(`SELECT id FROM tasks WHERE sharedId = ?`, [
@@ -710,14 +780,15 @@ export function applyHouseholdMerge(householdId: string, plan: MergePlan): Merge
       ]);
       if (!row) continue;
       const result = db.runSync(
-        `INSERT OR IGNORE INTO completions (taskId, date, completedAt, spoonsSpent, completedBy)
-         VALUES (?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO completions (taskId, date, completedAt, spoonsSpent, completedBy, completedById)
+         VALUES (?, ?, ?, ?, ?, ?)`,
         [
           row.id,
           completion.date,
           completion.completedAt,
           completion.spoonsSpent,
           completion.completedBy,
+          completion.completedById,
         ]
       );
       completionsAdded += result.changes;
@@ -863,14 +934,27 @@ export function restoreSnapshot(snapshot: DatabaseSnapshot) {
     }
 
     for (const c of snapshot.completions) {
+      // The two attribution columns are null together or set together: a name
+      // without an id would read as another member's work that nothing could ever
+      // match, so a half-populated pair is completed from the name it does have.
+      const completedBy =
+        typeof c.completedBy === "string" && c.completedBy.length > 0 ? c.completedBy : null;
+      const completedById =
+        completedBy === null
+          ? null
+          : typeof c.completedById === "string" && c.completedById.length > 0
+            ? c.completedById
+            : `name:${completedBy}`;
+
       db.runSync(
-        `INSERT OR IGNORE INTO completions (taskId, date, completedAt, spoonsSpent, completedBy) VALUES (?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO completions (taskId, date, completedAt, spoonsSpent, completedBy, completedById) VALUES (?, ?, ?, ?, ?, ?)`,
         [
           c.taskId,
           c.date,
           c.completedAt ?? new Date().toISOString(),
           typeof c.spoonsSpent === "number" ? c.spoonsSpent : null,
-          typeof c.completedBy === "string" && c.completedBy.length > 0 ? c.completedBy : null,
+          completedBy,
+          completedById,
         ]
       );
     }
@@ -906,10 +990,13 @@ export function restoreSnapshot(snapshot: DatabaseSnapshot) {
     for (const h of (snapshot.household ?? []).slice(0, 1)) {
       if (typeof h?.id !== "string" || typeof h?.name !== "string") continue;
       db.runSync(
-        `INSERT OR REPLACE INTO household (id, name, memberName, createdAt) VALUES (?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO household (id, name, memberId, memberName, createdAt) VALUES (?, ?, ?, ?, ?)`,
         [
           h.id,
           h.name,
+          // A membership without a member id could never be told apart from a
+          // housemate's work, so one is minted rather than left empty.
+          typeof h.memberId === "string" && h.memberId.length > 0 ? h.memberId : randomId(),
           typeof h.memberName === "string" && h.memberName.length > 0 ? h.memberName : "Me",
           h.createdAt ?? new Date().toISOString(),
         ]
