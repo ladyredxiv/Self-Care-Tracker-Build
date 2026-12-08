@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   Alert,
   Pressable,
@@ -51,7 +51,40 @@ export default function HouseholdScreen() {
     }
   }, []);
 
-  useFocusEffect(load);
+  /**
+   * Writes the name fields, if they actually changed.
+   *
+   * Split out from saveNames because this also runs as the screen goes away,
+   * where reloading state into a component that's leaving is pointless.
+   */
+  const persistNames = useCallback(() => {
+    if (!household) return;
+    const nextHousehold = householdName.trim() || household.name;
+    const nextMember = memberName.trim() || household.memberName;
+    if (nextHousehold === household.name && nextMember === household.memberName) return;
+    updateHousehold({ name: nextHousehold, memberName: nextMember });
+  }, [household, householdName, memberName]);
+
+  /**
+   * Latest persistNames, reachable from the unfocus cleanup below.
+   *
+   * The cleanup is created once per focus, so without this it would close over
+   * the name state as it was when the screen was focused — i.e. before anything
+   * was typed — and save nothing.
+   */
+  const persistNamesRef = useRef(persistNames);
+  persistNamesRef.current = persistNames;
+
+  useFocusEffect(
+    useCallback(() => {
+      load();
+      // Names are also saved on blur, but blur doesn't always get to happen:
+      // leaving with the back gesture or the hardware button tears the input
+      // down first, and the edit was silently lost — the field then re-seeded
+      // from the database on return, which read as the name refusing to stick.
+      return () => persistNamesRef.current();
+    }, [load])
+  );
 
   const create = () => {
     const created = createHousehold(householdName, memberName);
@@ -63,11 +96,7 @@ export default function HouseholdScreen() {
   };
 
   const saveNames = () => {
-    if (!household) return;
-    updateHousehold({
-      name: householdName.trim() || household.name,
-      memberName: memberName.trim() || household.memberName,
-    });
+    persistNames();
     load();
   };
 
