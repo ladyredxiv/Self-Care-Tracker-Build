@@ -40,6 +40,8 @@ function makeTask(overrides: Partial<Task> & { id: number }): Task {
     reminderEnabled: false,
     reminderTime: null,
     createdAt: "2026-01-01T00:00:00.000Z",
+    householdId: null,
+    sharedId: null,
     ...overrides,
   };
 }
@@ -226,6 +228,7 @@ describe("filterTasks", () => {
   ): TaskWithStatus => ({
     ...makeTask({ id }),
     completedToday: false,
+    completedByOther: null,
     spoonsSpentToday: null,
     fitsRemainingBudget: true,
     scheduledToday: true,
@@ -268,6 +271,19 @@ describe("filterTasks", () => {
     assert.equal(filterTasks(offDayDone, "done").length, 1);
   });
 
+  it("shows only the shared list for 'household'", () => {
+    const mixed = [
+      withStatus(1),
+      withStatus(2, { householdId: "house1", sharedId: "dishes" }),
+      withStatus(3, { householdId: "house1", sharedId: "bins", completedToday: true }),
+    ];
+    // Done or not: this is a view of the shared list, not of outstanding chores.
+    assert.deepEqual(
+      filterTasks(mixed, "household").map((t) => t.id),
+      [2, 3]
+    );
+  });
+
   it("never mutates the list it was given", () => {
     const original = [...tasks];
     filterTasks(tasks, "due");
@@ -282,6 +298,7 @@ describe("pickStartHere", () => {
   ): TaskWithStatus => ({
     ...makeTask({ id }),
     completedToday: false,
+    completedByOther: null,
     spoonsSpentToday: null,
     fitsRemainingBudget: true,
     scheduledToday: true,
@@ -405,6 +422,91 @@ describe("buildDayStatus with logged spoons", () => {
       completedDatesByTask: new Map(),
     });
     assert.equal(status.tasks[0].spoonsSpentToday, null);
+  });
+});
+
+describe("buildDayStatus with shared household tasks", () => {
+  const sharedTask = (id: number, energyCost: number) =>
+    makeTask({ id, energyCost, householdId: "house1", sharedId: `shared-${id}` });
+
+  it("charges a shared task you did yourself to your own day", () => {
+    const status = buildDayStatus({
+      tasks: [sharedTask(1, 4)],
+      date: FRIDAY,
+      budget: 10,
+      completedTaskIds: new Set([1]),
+      completedDatesByTask: new Map(),
+      completedByOther: new Map(),
+    });
+    assert.equal(status.spent, 4);
+    assert.equal(status.tasks[0].completedByOther, null);
+    assert.equal(status.tasks[0].spoonsSpentToday, 4);
+  });
+
+  it("counts a housemate's completion as done without charging you for it", () => {
+    const status = buildDayStatus({
+      tasks: [sharedTask(1, 4)],
+      date: FRIDAY,
+      budget: 10,
+      completedTaskIds: new Set([1]),
+      completedDatesByTask: new Map(),
+      completedByOther: new Map([[1, "Sam"]]),
+    });
+    assert.equal(status.tasks[0].completedToday, true);
+    assert.equal(status.tasks[0].completedByOther, "Sam");
+    // The whole point: it's off the list, but none of it came out of your day.
+    assert.equal(status.spent, 0);
+    assert.equal(status.remaining, 10);
+    assert.equal(status.tasks[0].spoonsSpentToday, null);
+  });
+
+  it("leaves the rest of the budget intact for a housemate's chore", () => {
+    // Without the exclusion, the 8-spoon chore Sam did would eat the day and leave
+    // the personal task reading as over budget.
+    const status = buildDayStatus({
+      tasks: [sharedTask(1, 8), makeTask({ id: 2, energyCost: 5 })],
+      date: FRIDAY,
+      budget: 10,
+      completedTaskIds: new Set([1]),
+      completedDatesByTask: new Map(),
+      completedByOther: new Map([[1, "Sam"]]),
+    });
+    const personal = status.tasks.find((t) => t.id === 2);
+    assert.equal(personal?.fitsRemainingBudget, true);
+  });
+
+  it("measures a shared interval task from whoever did it last", () => {
+    // Sam did it 3 days ago on an every-2-days chore: due, and 1 day waiting.
+    const status = buildDayStatus({
+      tasks: [
+        makeTask({
+          id: 1,
+          householdId: "house1",
+          sharedId: "shared-1",
+          scheduleType: "interval",
+          intervalDays: 2,
+        }),
+      ],
+      date: FRIDAY,
+      budget: 10,
+      completedTaskIds: new Set(),
+      completedDatesByTask: new Map([[1, new Set(["2026-09-22"])]]),
+      completedByOther: new Map(),
+    });
+    assert.equal(status.tasks[0].scheduledToday, true);
+    assert.equal(status.tasks[0].daysWaiting, 1);
+  });
+
+  it("treats an absent map as nobody else having done anything", () => {
+    const status = buildDayStatus({
+      tasks: [sharedTask(1, 4)],
+      date: FRIDAY,
+      budget: 10,
+      completedTaskIds: new Set([1]),
+      completedDatesByTask: new Map(),
+    });
+    assert.equal(status.spent, 4);
+    assert.equal(status.tasks[0].completedByOther, null);
   });
 });
 

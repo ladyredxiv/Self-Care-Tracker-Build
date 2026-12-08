@@ -12,7 +12,13 @@ import {
 } from "react-native";
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { useNavigation, useRoute } from "@react-navigation/native";
-import { createTask, deleteTask, getTaskById, updateTask } from "../db/database";
+import {
+  createTask,
+  deleteTask,
+  getHousehold,
+  getTaskById,
+  updateTask,
+} from "../db/database";
 import { cancelTaskReminders, requestNotificationPermissions } from "../notifications";
 import { syncRemindersForTask } from "../reminders";
 import { useScreenPadding } from "../hooks/useScreenPadding";
@@ -77,6 +83,9 @@ export default function TaskFormScreen() {
   const [reminderEnabled, setReminderEnabled] = useState(false);
   const [reminderTime, setReminderTime] = useState("09:00");
   const [showTimePicker, setShowTimePicker] = useState(false);
+  /** Read once: membership can't change while this modal is open. */
+  const [household] = useState(getHousehold);
+  const [isShared, setIsShared] = useState(false);
 
   useEffect(() => {
     if (!isEditing) return;
@@ -96,6 +105,7 @@ export default function TaskFormScreen() {
     setEnergyCost(String(Math.abs(task.energyCost)));
     setReminderEnabled(task.reminderEnabled);
     setReminderTime(task.reminderTime ?? "09:00");
+    setIsShared(task.householdId !== null);
   }, [isEditing, taskId]);
 
   const toggleDay = (day: DayOfWeek) => {
@@ -149,6 +159,9 @@ export default function TaskFormScreen() {
       icon,
       reminderEnabled,
       reminderTime: reminderEnabled ? reminderTime : null,
+      // Only ever this device's own household, so a task can't be shared with one
+      // it isn't in — and the switch isn't even rendered without a household.
+      householdId: isShared && household ? household.id : null,
     };
 
     const id = isEditing ? taskId : createTask(payload);
@@ -260,6 +273,25 @@ export default function TaskFormScreen() {
         <Text style={styles.hint}>
           Always gets a spoon first, however long other things have been waiting.
         </Text>
+      )}
+
+      {household && (
+        <>
+          <View style={styles.reminderRow}>
+            <Text style={styles.label}>Shared with household</Text>
+            <Switch
+              value={isShared}
+              onValueChange={setIsShared}
+              trackColor={{ false: palette.spoonEmpty, true: palette.highlight }}
+              thumbColor={palette.surface}
+            />
+          </View>
+          <Text style={styles.hint}>
+            {isShared
+              ? `Everyone in ${household.name} has this on their list, and whoever gets to it marks it done for all of you. Reminders stay yours alone.`
+              : `Put it on ${household.name}'s shared list instead of only your own.`}
+          </Text>
+        </>
       )}
 
       <Text style={styles.label}>Category</Text>

@@ -45,6 +45,15 @@ export interface Task {
   reminderEnabled: boolean;
   reminderTime: string | null; // "HH:MM", 24-hour, local time
   createdAt: string;
+  /** Household this task is shared with, or null for a task that's only yours. */
+  householdId: string | null;
+  /**
+   * Stable identity for a shared task across devices, null for a personal one.
+   *
+   * `id` is a rowid and means nothing on anyone else's phone, so everything that
+   * travels between members — task edits, completions — is keyed on this instead.
+   */
+  sharedId: string | null;
 }
 
 export interface Completion {
@@ -57,6 +66,31 @@ export interface Completion {
    * than derived from the task so editing a cost can't rewrite history.
    */
   spoonsSpent: number | null;
+  /**
+   * The household member this completion came in from, or null when it was this
+   * device's own user.
+   *
+   * Null is the load-bearing case: it's what separates "I did this, charge it to my
+   * budget" from "a housemate did this, so the task is done but it cost me nothing".
+   * Every query that reports personal spend filters on it.
+   */
+  completedBy: string | null;
+}
+
+/**
+ * The household this device belongs to, if any.
+ *
+ * One at a time, deliberately: the spoon budget is personal and a single shared
+ * list is the whole point, so nothing ever has to ask which household a task is
+ * for. Joining another household requires leaving this one.
+ */
+export interface Household {
+  /** Shared across every member's device; generated once by whoever created it. */
+  id: string;
+  name: string;
+  /** How this device's completions are labelled for the rest of the household. */
+  memberName: string;
+  createdAt: string;
 }
 
 export interface DailyBudget {
@@ -93,11 +127,21 @@ export interface DatabaseSnapshot {
   settings: any[];
   /** Optional: absent from backups written before day logs existed. */
   dayLogs?: any[];
+  /** Optional: absent from backups written before households existed. */
+  household?: any[];
 }
 
 export interface TaskWithStatus extends Task {
   completedToday: boolean;
-  /** Spoons logged today, which may be less than energyCost for a partial. */
+  /**
+   * The housemate who completed it today, or null when it was you (or nobody).
+   * Their doing it marks the task done without costing you anything.
+   */
+  completedByOther: string | null;
+  /**
+   * Spoons *you* logged today, which may be less than energyCost for a partial.
+   * Null when a housemate did it, since none of it came out of your day.
+   */
   spoonsSpentToday: number | null;
   fitsRemainingBudget: boolean;
   scheduledToday: boolean;

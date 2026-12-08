@@ -13,6 +13,7 @@ import { useFocusEffect, useNavigation, useRoute } from "@react-navigation/nativ
 import {
   completeTask,
   DEFAULT_BUDGET_KEY,
+  getHousehold,
   setBudgetForDate,
   setSetting,
   uncompleteTask,
@@ -82,6 +83,8 @@ export default function HomeScreen() {
   const [progressStyle, setProgressStyleState] = useState<ProgressStyle>("recent");
   const [sleepHours, setSleepHours] = useState<number | null>(null);
   const [taskFilter, setTaskFilter] = useState<TaskFilter>("all");
+  /** Drives whether the Household filter is offered at all. */
+  const [inHousehold, setInHousehold] = useState(false);
   /** Task whose action sheet is open. */
   const [sheetTask, setSheetTask] = useState<TaskWithStatus | null>(null);
 
@@ -94,6 +97,7 @@ export default function HomeScreen() {
     setTasks(status.tasks);
     setDayLog(getDayLog(today));
     setProgressStyleState(getProgressStyle());
+    setInHousehold(getHousehold() !== null);
     // Fire-and-forget: the ongoing readout should track whatever just changed.
     void refreshStatusNotification();
     // Resolves later, or not at all without Health Connect; purely additive context.
@@ -157,7 +161,15 @@ export default function HomeScreen() {
   const sheetOptions = (task: TaskWithStatus): SheetOption[] => {
     if (task.completedToday) {
       return [
-        { label: "Mark as not done", onPress: () => toggleComplete(task) },
+        {
+          label: "Mark as not done",
+          // There's no way to retract a completion on someone else's phone, so say
+          // plainly that this only changes what you see.
+          detail: task.completedByOther
+            ? `${task.completedByOther} marked this done — un-ticking it only changes your copy.`
+            : undefined,
+          onPress: () => toggleComplete(task),
+        },
         { label: "Edit task", onPress: () => editTask(task) },
       ];
     }
@@ -203,8 +215,11 @@ export default function HomeScreen() {
   const startHere = useMemo(() => pickStartHere(tasks), [tasks]);
 
   const sections = useMemo<TaskSection[]>(() => {
+    // Falls back rather than showing nothing, for the case where the household was
+    // left while its filter was the one selected.
+    const filter = !inHousehold && taskFilter === "household" ? "all" : taskFilter;
     // Filtering only applies on the Tasks tab; Today always shows the day as it is.
-    const visible = isTaskList ? filterTasks(tasks, taskFilter) : tasks;
+    const visible = isTaskList ? filterTasks(tasks, filter) : tasks;
 
     const result: TaskSection[] = groupByTimeOfDay(
       visible.filter((t) => t.scheduledToday)
@@ -225,7 +240,7 @@ export default function HomeScreen() {
       });
     }
     return result;
-  }, [tasks, isTaskList, taskFilter]);
+  }, [tasks, isTaskList, taskFilter, inHousehold]);
 
   return (
     <View style={[styles.container, { paddingTop }]}>
@@ -233,7 +248,13 @@ export default function HomeScreen() {
         <>
           <StorybookHeader title="Tasks" subtitle="Everything you're tracking" />
           <View style={styles.filterRow}>
-            {(["all", "due", "done"] as TaskFilter[]).map((value) => {
+            {([
+              "all",
+              "due",
+              "done",
+              // Pointless noise for anyone not sharing a list.
+              ...(inHousehold ? (["household"] as const) : []),
+            ] as TaskFilter[]).map((value) => {
               const selected = taskFilter === value;
               return (
                 <Pressable
@@ -344,6 +365,18 @@ function describeCost(task: TaskWithStatus): string {
   return `${task.energyCost} ${task.energyCost === 1 ? "spoon" : "spoons"}`;
 }
 
+/**
+ * What the "done" tag says. A housemate's name instead of a spoon count, because
+ * a shared chore someone else did cost this person nothing — there is no amount to
+ * report, only who it was.
+ */
+function describeDone(task: TaskWithStatus): string {
+  if (task.completedByOther !== null) return `done by ${task.completedByOther}`;
+  return task.spoonsSpentToday !== null && task.spoonsSpentToday !== task.energyCost
+    ? `${task.spoonsSpentToday} of ${task.energyCost}`
+    : "done";
+}
+
 function describeSchedule(task: TaskWithStatus): string {
   switch (task.scheduleType) {
     case "interval":
@@ -400,6 +433,7 @@ function TaskRow({
           {task.name}
           {task.isEssential ? " ·" : ""}
           {task.isEssential ? <Text style={styles.essentialTag}> essential</Text> : null}
+          {task.householdId !== null ? <Text style={styles.sharedTag}> · shared</Text> : null}
         </Text>
         <Text style={styles.taskMeta}>
           {task.energyCost < 0
@@ -418,13 +452,7 @@ function TaskRow({
         </Text>
       )}
       {blocked && <Text style={styles.blockedTag}>over budget</Text>}
-      {task.completedToday && (
-        <Text style={styles.doneTag}>
-          {task.spoonsSpentToday !== null && task.spoonsSpentToday !== task.energyCost
-            ? `${task.spoonsSpentToday} of ${task.energyCost}`
-            : "done"}
-        </Text>
-      )}
+      {task.completedToday && <Text style={styles.doneTag}>{describeDone(task)}</Text>}
       <Pressable
         hitSlop={10}
         style={styles.editButton}
@@ -477,6 +505,9 @@ const createStyles = (palette: Palette) =>
   listContent: { paddingHorizontal: 16, paddingBottom: 100 },
   filterRow: {
     flexDirection: "row",
+    // Wraps because a fourth chip appears for anyone in a household, which is more
+    // than fits across a narrow phone.
+    flexWrap: "wrap",
     gap: 8,
     paddingHorizontal: 16,
     marginTop: 12,
@@ -551,6 +582,8 @@ const createStyles = (palette: Palette) =>
   // Muted rather than alarming: waiting time is a sorting signal, not a telling-off.
   waitingTag: { fontSize: 12, color: palette.textMuted, marginRight: 8 },
   essentialTag: { fontSize: 12, fontWeight: "400", color: palette.highlight },
+  /** Quieter than "essential": useful to know, not a thing to be drawn to. */
+  sharedTag: { fontSize: 12, fontWeight: "400", color: palette.badgeText },
   doneTag: { fontSize: 12, color: palette.doneText, fontWeight: "600" },
   editButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
   editDots: { gap: 3 },

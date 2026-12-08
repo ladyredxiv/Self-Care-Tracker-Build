@@ -21,6 +21,7 @@ import HomeScreen from "./src/screens/HomeScreen";
 import TaskFormScreen from "./src/screens/TaskFormScreen";
 import StatsScreen from "./src/screens/StatsScreen";
 import SettingsScreen from "./src/screens/SettingsScreen";
+import HouseholdScreen from "./src/screens/HouseholdScreen";
 import { ThemeProvider, useTheme } from "./src/theme";
 
 const Stack = createNativeStackNavigator();
@@ -82,6 +83,7 @@ function ThemedNavigation() {
         <Stack.Screen name="Tasks" component={HomeScreen} />
         <Stack.Screen name="Stats" component={StatsScreen} />
         <Stack.Screen name="Settings" component={SettingsScreen} />
+        <Stack.Screen name="Household" component={HouseholdScreen} />
         <Stack.Screen
           name="TaskForm"
           component={TaskFormScreen}

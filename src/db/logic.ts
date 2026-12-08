@@ -221,6 +221,14 @@ export interface DayStatusInput {
    * completion recorded before this was tracked still counts correctly.
    */
   spoonsSpentByTask?: ReadonlyMap<number, number>;
+  /**
+   * Housemate who got to a shared task first today, per task.
+   *
+   * A task in here is done — it drops off everyone's list and resets its interval
+   * — but costs this person nothing, so it must stay out of `spent`. Absent for
+   * anyone not in a household.
+   */
+  completedByOther?: ReadonlyMap<number, string>;
 }
 
 export interface DayStatus {
@@ -249,6 +257,8 @@ export function buildDayStatus(input: DayStatusInput): DayStatus {
 
   const spoonsSpentFor = (task: Task) => spoonsSpentByTask?.get(task.id) ?? task.energyCost;
 
+  const otherMemberFor = (task: Task) => input.completedByOther?.get(task.id) ?? null;
+
   const completedDatesFor = (task: Task) =>
     completedDatesByTask.get(task.id) ?? new Set<string>();
 
@@ -259,8 +269,11 @@ export function buildDayStatus(input: DayStatusInput): DayStatus {
 
   // Sums what was actually logged rather than what each task currently costs, so a
   // partial completion is reflected and editing a cost doesn't move today's total.
+  // A shared task a housemate did is excluded: it's done, but none of it came out
+  // of this person's day, and charging them for it would wreck the one number the
+  // whole app turns on.
   const spent = tasks
-    .filter((t) => completedTaskIds.has(t.id))
+    .filter((t) => completedTaskIds.has(t.id) && otherMemberFor(t) === null)
     .reduce((sum, t) => sum + spoonsSpentFor(t), 0);
   const remaining = budget - spent;
 
@@ -296,6 +309,7 @@ export function buildDayStatus(input: DayStatusInput): DayStatus {
     )
     .map(({ task, due }) => {
       const completedToday = completedTaskIds.has(task.id);
+      const completedByOther = otherMemberFor(task);
       const fitsRemainingBudget =
         completedToday ||
         // A restorative activity gives energy back, so it's always available — and
@@ -309,9 +323,12 @@ export function buildDayStatus(input: DayStatusInput): DayStatus {
       return {
         ...task,
         completedToday,
+        completedByOther,
         fitsRemainingBudget,
         scheduledToday: true,
-        spoonsSpentToday: completedToday ? spoonsSpentFor(task) : null,
+        // Null for a housemate's completion: the figure means "what this cost you".
+        spoonsSpentToday:
+          completedToday && completedByOther === null ? spoonsSpentFor(task) : null,
         streak: streakFor(task),
         recentCompletions: recentCompletionCount(completedDatesFor(task), date),
         daysWaiting: due.daysWaiting,
@@ -323,6 +340,7 @@ export function buildDayStatus(input: DayStatusInput): DayStatus {
     .map(({ task, due }) => ({
       ...task,
       completedToday: false,
+      completedByOther: null,
       fitsRemainingBudget: false,
       scheduledToday: false,
       spoonsSpentToday: null,
@@ -539,12 +557,13 @@ export function pickStartHere(
     .slice(0, limit);
 }
 
-export type TaskFilter = "all" | "due" | "done";
+export type TaskFilter = "all" | "due" | "done" | "household";
 
 export const TASK_FILTER_LABELS: Record<TaskFilter, string> = {
   all: "All tasks",
   due: "Due today",
   done: "Done today",
+  household: "Household",
 };
 
 /**
@@ -552,7 +571,10 @@ export const TASK_FILTER_LABELS: Record<TaskFilter, string> = {
  *
  * Applied after buildDayStatus rather than inside it, so filtering can never
  * change what counts as spent or which tasks were allocated a spoon — the budget
- * has to mean the same thing whichever view you're looking at.
+ * has to mean the same thing whichever view you're looking at. "household" is a
+ * view of the shared list for the same reason: shared tasks live in the one day
+ * alongside personal ones, drawing on the same budget, rather than in a second
+ * list with a budget of its own. There's only one of you.
  */
 export function filterTasks(tasks: TaskWithStatus[], filter: TaskFilter): TaskWithStatus[] {
   switch (filter) {
@@ -560,6 +582,8 @@ export function filterTasks(tasks: TaskWithStatus[], filter: TaskFilter): TaskWi
       return tasks.filter((task) => task.scheduledToday && !task.completedToday);
     case "done":
       return tasks.filter((task) => task.completedToday);
+    case "household":
+      return tasks.filter((task) => task.householdId !== null);
     case "all":
       return tasks;
   }
