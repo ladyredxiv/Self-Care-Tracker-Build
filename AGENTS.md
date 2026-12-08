@@ -11,9 +11,10 @@ push tokens), so nothing here needs Google Play Services.
 
 # EAS release compatibility
 
-Use `runtimeVersion.policy: "appVersion"`. The installed APK is **1.0.1**, so
-`expo.version` in app.json must stay `1.0.1` for updates to reach it. Keep
-package.json's version aligned.
+Use `runtimeVersion.policy: "appVersion"`. The installed APK is **1.0.2**
+(built and installed 2026-12-07, carrying the react-native-web / metro-runtime
+removal from PR #18), so `expo.version` in app.json must stay `1.0.2` for
+updates to reach it. Keep package.json's version aligned.
 
 ## Before changing this, check what is actually installed
 
@@ -27,6 +28,12 @@ This has now broken twice, in both directions:
   build stranded it: updates stamped `"1.0.1"` matched nothing.
 - Reverting config to `fingerprint` *after* a 1.0.1 APK had been built and
   installed stranded it again, the same way.
+
+There was also a third, quieter window: between PR #18 (which bumped the config
+to 1.0.2 for a dependency change) and the 1.0.2 APK actually being built,
+updates stamped 1.0.2 could reach nothing, because the only installed binary was
+still 1.0.1. **Bumping the version and building the APK are one change, not
+two** — leave them apart and OTA is dead until the build lands.
 
 Either mismatch is silent. `eas update` succeeds, the phone reports "nothing new
 to install", and nothing anywhere reports an error.
