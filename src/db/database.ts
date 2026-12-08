@@ -4,10 +4,18 @@ import {
   DayLog,
   DayOfWeek,
   DayRating,
+  Household,
   ScheduleType,
   Task,
   TimeOfDay,
 } from "../types";
+import {
+  MergeOutcome,
+  MergePlan,
+  randomId,
+  SharedCompletion,
+  SharedTask,
+} from "../utils/householdFormat";
 
 const db = SQLite.openDatabaseSync("selfcare.db");
 
@@ -58,6 +66,14 @@ export function initDatabase() {
       note TEXT,
       updatedAt TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS household (
+      id TEXT PRIMARY KEY NOT NULL,
+      name TEXT NOT NULL,
+      memberId TEXT NOT NULL,
+      memberName TEXT NOT NULL,
+      createdAt TEXT NOT NULL
+    );
   `);
 
   ensureColumn("tasks", "reminderEnabled", "INTEGER NOT NULL DEFAULT 0");
@@ -65,11 +81,34 @@ export function initDatabase() {
   ensureColumn("tasks", "intervalDays", "INTEGER");
   ensureColumn("tasks", "isEssential", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn("tasks", "icon", "TEXT");
+  ensureColumn("tasks", "householdId", "TEXT");
+  ensureColumn("tasks", "sharedId", "TEXT");
+  ensureColumn("completions", "completedBy", "TEXT");
+  ensureColumn("completions", "completedById", "TEXT");
+  ensureMemberId();
   migrateCompletionSpoons();
   migrateToScheduleTypes();
   enforceOneCompletionPerTaskPerDay();
 
   db.execSync(`CREATE INDEX IF NOT EXISTS idx_completions_date ON completions (date)`);
+  // NULLs are distinct in a SQLite unique index, so personal tasks (sharedId NULL)
+  // are unaffected while a shared task can only ever land once per device.
+  db.execSync(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_sharedId ON tasks (sharedId)`);
+}
+
+/**
+ * Gives an existing membership row an opaque member id.
+ *
+ * Only reachable from a build of this feature that predates member ids, where
+ * identity was the display name — which let two housemates with the same name
+ * claim each other's completions. A membership can't be left without one, since
+ * it's what every attribution decision is made on.
+ */
+function ensureMemberId() {
+  if (!ensureColumn("household", "memberId", "TEXT")) return;
+  db.runSync(`UPDATE household SET memberId = ? WHERE memberId IS NULL OR memberId = ''`, [
+    randomId(),
+  ]);
 }
 
 /**
@@ -170,12 +209,14 @@ export interface TaskInput {
   icon: string | null;
   reminderEnabled: boolean;
   reminderTime: string | null;
+  /** Household to share it with, or null to keep it to yourself. */
+  householdId: string | null;
 }
 
 export function createTask(task: TaskInput): number {
   const result = db.runSync(
-    `INSERT INTO tasks (name, energyCost, category, timeOfDay, scheduleType, daysOfWeek, intervalDays, isEssential, icon, isRecurring, reminderEnabled, reminderTime, createdAt)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO tasks (name, energyCost, category, timeOfDay, scheduleType, daysOfWeek, intervalDays, isEssential, icon, isRecurring, reminderEnabled, reminderTime, createdAt, householdId, sharedId)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       task.name,
       task.energyCost,
@@ -192,6 +233,8 @@ export function createTask(task: TaskInput): number {
       task.reminderEnabled ? 1 : 0,
       task.reminderTime,
       new Date().toISOString(),
+      task.householdId,
+      task.householdId ? randomId() : null,
     ]
   );
   return result.lastInsertRowId;
@@ -213,8 +256,18 @@ export function deleteTask(id: number) {
 }
 
 export function updateTask(id: number, task: TaskInput) {
+  // A task turning shared needs an identity the rest of the household can refer
+  // to; one turning personal keeps its history but drops out of every future
+  // sync. An already-shared task must keep the id housemates already hold.
+  const existing = db.getFirstSync<any>(`SELECT sharedId FROM tasks WHERE id = ?`, [id]);
+  const sharedId = task.householdId
+    ? typeof existing?.sharedId === "string" && existing.sharedId.length > 0
+      ? existing.sharedId
+      : randomId()
+    : null;
+
   db.runSync(
-    `UPDATE tasks SET name = ?, energyCost = ?, category = ?, timeOfDay = ?, scheduleType = ?, daysOfWeek = ?, intervalDays = ?, isEssential = ?, icon = ?, isRecurring = ?, reminderEnabled = ?, reminderTime = ? WHERE id = ?`,
+    `UPDATE tasks SET name = ?, energyCost = ?, category = ?, timeOfDay = ?, scheduleType = ?, daysOfWeek = ?, intervalDays = ?, isEssential = ?, icon = ?, isRecurring = ?, reminderEnabled = ?, reminderTime = ?, householdId = ?, sharedId = ? WHERE id = ?`,
     [
       task.name,
       task.energyCost,
@@ -228,6 +281,8 @@ export function updateTask(id: number, task: TaskInput) {
       task.scheduleType === "once" ? 0 : 1,
       task.reminderEnabled ? 1 : 0,
       task.reminderTime,
+      task.householdId,
+      sharedId,
       id,
     ]
   );
@@ -257,14 +312,32 @@ function rowToTask(row: any): Task {
     reminderEnabled: !!row.reminderEnabled,
     reminderTime: row.reminderTime ?? null,
     createdAt: row.createdAt,
+    householdId: typeof row.householdId === "string" && row.householdId.length > 0
+      ? row.householdId
+      : null,
+    sharedId: typeof row.sharedId === "string" && row.sharedId.length > 0 ? row.sharedId : null,
   };
 }
 
 // ---- Completions ----
 
 /**
+ * Restricts a completions query to this device's own work.
+ *
+ * `completedBy` is NULL for everything the person using this phone did, and names
+ * a housemate for anything that arrived in a household sync — paired with a
+ * `completedById`, which is the opaque identity the matching is actually done on.
+ * Personal spend, averages, progress and cost calibration must all count only
+ * the former: a housemate doing the washing up doesn't come out of your day, even
+ * though it does mark the task done for both of you.
+ */
+const MINE_ONLY = `completions.completedBy IS NULL`;
+
+/**
  * Logs a completion. `spoonsSpent` allows a reduced amount for "did a bit of it";
  * omitting it charges the task's current cost.
+ *
+ * `completedBy` is left NULL, which is what marks it as this device's own work.
  */
 export function completeTask(taskId: number, date: string, spoonsSpent?: number) {
   const amount = spoonsSpent ?? getTaskById(taskId)?.energyCost ?? 0;
@@ -274,15 +347,32 @@ export function completeTask(taskId: number, date: string, spoonsSpent?: number)
   );
 }
 
-/** Spoons actually logged per task for a date. */
+/** Spoons this device's user actually logged per task for a date. */
 export function getSpoonsSpentForDate(date: string): Map<number, number> {
   const rows = db.getAllSync<any>(
-    `SELECT taskId, spoonsSpent FROM completions WHERE date = ?`,
+    `SELECT taskId, spoonsSpent FROM completions WHERE date = ? AND ${MINE_ONLY}`,
     [date]
   );
   const byTask = new Map<number, number>();
   for (const row of rows) {
     if (typeof row.spoonsSpent === "number") byTask.set(row.taskId, row.spoonsSpent);
+  }
+  return byTask;
+}
+
+/**
+ * Housemate who completed each task on a date, for the shared tasks they got to
+ * first. Only other members appear here, so a task in this map is one that is
+ * done without having cost you anything.
+ */
+export function getCompletedByForDate(date: string): Map<number, string> {
+  const rows = db.getAllSync<any>(
+    `SELECT taskId, completedBy FROM completions WHERE date = ? AND completedBy IS NOT NULL`,
+    [date]
+  );
+  const byTask = new Map<number, string>();
+  for (const row of rows) {
+    if (typeof row.completedBy === "string") byTask.set(row.taskId, row.completedBy);
   }
   return byTask;
 }
@@ -295,12 +385,20 @@ export function getLoggedCostStats(
   return db.getAllSync<any>(
     `SELECT taskId, COUNT(*) as times, AVG(spoonsSpent) as averageSpent
      FROM completions
-     WHERE date BETWEEN ? AND ? AND spoonsSpent IS NOT NULL
+     WHERE date BETWEEN ? AND ? AND spoonsSpent IS NOT NULL AND ${MINE_ONLY}
      GROUP BY taskId`,
     [startDate, endDate]
   );
 }
 
+/**
+ * Un-ticks a day, including a shared task a housemate ticked.
+ *
+ * That removal is local only — there is no way to retract something from someone
+ * else's phone, and it comes back if their list is opened again while it still
+ * contains it. It's allowed anyway so a mistaken shared completion isn't
+ * permanently stuck on everyone's day; the action sheet says as much.
+ */
 export function uncompleteTask(taskId: number, date: string) {
   db.runSync(`DELETE FROM completions WHERE taskId = ? AND date = ?`, [taskId, date]);
 }
@@ -311,12 +409,39 @@ export function getCompletionsForDate(date: string): number[] {
 }
 
 /**
- * Every completion date, grouped by task, for streak calculation. Loading the
- * whole table at once keeps this a single query instead of one per task; a
- * personal tracker's completion history stays small.
+ * Every completion date, grouped by task — anyone's, including a housemate's.
+ *
+ * This answers questions about the TASK: whether it's due, how long it's been
+ * waiting, whether a reminder should still fire. For a shared chore "how long
+ * since this was last done" means since anyone in the household did it, which is
+ * the whole point of putting it on the household list.
+ *
+ * Questions about the PERSON — their streak, their count over the last 30 days —
+ * take getOwnCompletedDatesByTask instead. That split is the rule: anything
+ * describing you counts only your own work; anything describing the task counts
+ * everyone's.
+ *
+ * Loading the whole table at once keeps this a single query instead of one per
+ * task; a personal tracker's completion history stays small.
  */
 export function getCompletedDatesByTask(): Map<number, Set<string>> {
-  const rows = db.getAllSync<any>(`SELECT taskId, date FROM completions`);
+  return groupDatesByTask(db.getAllSync<any>(`SELECT taskId, date FROM completions`));
+}
+
+/**
+ * Completion dates for this device's own work only, for the progress measures.
+ *
+ * A streak or a "12× in 30d" on a shared row describes the person looking at it,
+ * so counting a housemate's turns would overstate what they themselves managed —
+ * the same reason a housemate's chore stays out of their spend.
+ */
+export function getOwnCompletedDatesByTask(): Map<number, Set<string>> {
+  return groupDatesByTask(
+    db.getAllSync<any>(`SELECT taskId, date FROM completions WHERE ${MINE_ONLY}`)
+  );
+}
+
+function groupDatesByTask(rows: any[]): Map<number, Set<string>> {
   const byTask = new Map<number, Set<string>>();
   for (const row of rows) {
     let dates = byTask.get(row.taskId);
@@ -379,7 +504,7 @@ export function getEnergyByDate(startDate: string, endDate: string): Record<stri
             SUM(CASE WHEN ${amount} < 0 THEN -${amount} ELSE 0 END) as restored
      FROM completions
      JOIN tasks ON tasks.id = completions.taskId
-     WHERE completions.date BETWEEN ? AND ?
+     WHERE completions.date BETWEEN ? AND ? AND ${MINE_ONLY}
      GROUP BY completions.date`,
     [startDate, endDate]
   );
@@ -438,14 +563,17 @@ function rowToDayLog(row: any): DayLog {
   };
 }
 
-/** Completions per task over a date range, for the summary report. */
+/**
+ * Completions per task over a date range, for the summary report. Own work only:
+ * the summary describes what the person it's about actually did.
+ */
 export function getCompletionCountsByTask(
   startDate: string,
   endDate: string
 ): { taskId: number; completions: number }[] {
   return db.getAllSync<any>(
     `SELECT taskId, COUNT(*) as completions
-     FROM completions WHERE date BETWEEN ? AND ? GROUP BY taskId`,
+     FROM completions WHERE date BETWEEN ? AND ? AND ${MINE_ONLY} GROUP BY taskId`,
     [startDate, endDate]
   );
 }
@@ -461,7 +589,7 @@ export function getEnergySpentByCategory(
                      THEN COALESCE(completions.spoonsSpent, tasks.energyCost) ELSE 0 END) as spent
      FROM completions
      JOIN tasks ON tasks.id = completions.taskId
-     WHERE completions.date BETWEEN ? AND ?
+     WHERE completions.date BETWEEN ? AND ? AND ${MINE_ONLY}
      GROUP BY tasks.category`,
     [startDate, endDate]
   );
@@ -482,6 +610,244 @@ export function setSetting(key: string, value: string) {
   );
 }
 
+// ---- Household ----
+
+/** The household this device belongs to, or null if it isn't in one. */
+export function getHousehold(): Household | null {
+  const row = db.getFirstSync<any>(`SELECT * FROM household LIMIT 1`);
+  return row ? rowToHousehold(row) : null;
+}
+
+/**
+ * Records membership of a household, replacing any current one.
+ *
+ * Only ever one row: a device is in at most one household, so nothing downstream
+ * has to ask which household a task belongs to.
+ */
+export function setHousehold(household: Household) {
+  db.withTransactionSync(() => {
+    db.runSync(`DELETE FROM household`);
+    db.runSync(
+      `INSERT INTO household (id, name, memberId, memberName, createdAt) VALUES (?, ?, ?, ?, ?)`,
+      [
+        household.id,
+        household.name,
+        household.memberId,
+        household.memberName,
+        household.createdAt,
+      ]
+    );
+  });
+}
+
+/**
+ * Renames the household, or changes how this device's completions are labelled.
+ *
+ * The member id is deliberately not touched: it's this device's identity within
+ * the household, and changing it would make every completion already recorded
+ * elsewhere look like a stranger's.
+ */
+export function updateHousehold(fields: { name?: string; memberName?: string }) {
+  if (fields.name !== undefined) {
+    db.runSync(`UPDATE household SET name = ?`, [fields.name]);
+  }
+  if (fields.memberName !== undefined) {
+    db.runSync(`UPDATE household SET memberName = ?`, [fields.memberName]);
+  }
+}
+
+/**
+ * Leaves the household, keeping its tasks as personal ones.
+ *
+ * Deleting them would take their completion history with them — including the
+ * share of it this person did themselves — and an app about pacing shouldn't
+ * silently rewrite someone's past because of an admin action. They simply stop
+ * being shared: clearing `sharedId` is what drops them out of every future sync.
+ */
+export function leaveHousehold() {
+  db.withTransactionSync(() => {
+    db.runSync(
+      `UPDATE tasks SET householdId = NULL, sharedId = NULL WHERE householdId IS NOT NULL`
+    );
+    db.runSync(`DELETE FROM household`);
+  });
+}
+
+function rowToHousehold(row: any): Household {
+  return {
+    id: row.id,
+    name: row.name,
+    memberId: row.memberId,
+    memberName: row.memberName,
+    createdAt: row.createdAt,
+  };
+}
+
+/** The household's shared task list, in the shape that travels between devices. */
+export function getSharedTasks(householdId: string): SharedTask[] {
+  const rows = db.getAllSync<any>(
+    `SELECT * FROM tasks WHERE householdId = ? AND sharedId IS NOT NULL ORDER BY id`,
+    [householdId]
+  );
+  return rows.map((row) => {
+    const task = rowToTask(row);
+    return {
+      sharedId: task.sharedId as string,
+      name: task.name,
+      energyCost: task.energyCost,
+      category: task.category,
+      timeOfDay: task.timeOfDay,
+      scheduleType: task.scheduleType,
+      daysOfWeek: task.daysOfWeek,
+      intervalDays: task.intervalDays,
+      isEssential: task.isEssential,
+      icon: task.icon,
+    };
+  });
+}
+
+/**
+ * Completions of the household's shared tasks since `fromDate`, attributed for
+ * export. See HOUSEHOLD_SHARE_WINDOW_DAYS for why the range is bounded.
+ *
+ * This device's own completions carry a NULL `completedBy`/`completedById`
+ * locally, so they're stamped with the member's own identity on the way out —
+ * otherwise they'd arrive on a housemate's phone looking like that housemate's
+ * own work and be charged to their budget.
+ */
+export function getSharedCompletions(
+  householdId: string,
+  member: { id: string; name: string },
+  fromDate: string
+): SharedCompletion[] {
+  const rows = db.getAllSync<any>(
+    `SELECT tasks.sharedId as sharedId, completions.date as date,
+            completions.completedAt as completedAt, completions.spoonsSpent as spoonsSpent,
+            completions.completedBy as completedBy,
+            completions.completedById as completedById
+     FROM completions
+     JOIN tasks ON tasks.id = completions.taskId
+     WHERE tasks.householdId = ? AND tasks.sharedId IS NOT NULL AND completions.date >= ?
+     ORDER BY completions.date`,
+    [householdId, fromDate]
+  );
+  return rows.map((row) => ({
+    sharedId: row.sharedId,
+    date: row.date,
+    completedAt: row.completedAt,
+    spoonsSpent: typeof row.spoonsSpent === "number" ? row.spoonsSpent : null,
+    completedById: typeof row.completedById === "string" ? row.completedById : member.id,
+    completedBy: typeof row.completedBy === "string" ? row.completedBy : member.name,
+  }));
+}
+
+/** `sharedId`s already on this device, which is what decides create vs. update. */
+export function getKnownSharedIds(): Set<string> {
+  const rows = db.getAllSync<any>(`SELECT sharedId FROM tasks WHERE sharedId IS NOT NULL`);
+  return new Set(rows.map((row) => row.sharedId as string));
+}
+
+/**
+ * Applies a merge plan from a housemate's share file, in one transaction so a
+ * failure part-way can't leave the shared list half-updated.
+ *
+ * Reported counts come from what was actually written: the one-completion-per-
+ * task-per-day index drops anything already recorded, and calling those new would
+ * overstate every sync.
+ */
+export function applyHouseholdMerge(
+  householdId: string,
+  plan: MergePlan,
+  sharer: { id: string; name: string }
+): MergeOutcome {
+  let completionsAdded = 0;
+
+  db.withTransactionSync(() => {
+    for (const task of plan.create) insertSharedTask(householdId, task);
+    for (const task of plan.update) updateSharedTask(task);
+
+    // Every row in the file that is the sharer's own carries their current name,
+    // so this is the moment their rename can be picked up on the work we already
+    // hold. Keyed on the member id, which is exactly what survives a rename.
+    db.runSync(`UPDATE completions SET completedBy = ? WHERE completedById = ?`, [
+      sharer.name,
+      sharer.id,
+    ]);
+
+    for (const completion of plan.completions) {
+      const row = db.getFirstSync<any>(`SELECT id FROM tasks WHERE sharedId = ?`, [
+        completion.sharedId,
+      ]);
+      if (!row) continue;
+      const result = db.runSync(
+        `INSERT OR IGNORE INTO completions (taskId, date, completedAt, spoonsSpent, completedBy, completedById)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          row.id,
+          completion.date,
+          completion.completedAt,
+          completion.spoonsSpent,
+          completion.completedBy,
+          completion.completedById,
+        ]
+      );
+      completionsAdded += result.changes;
+    }
+  });
+
+  return { created: plan.create.length, updated: plan.update.length, completionsAdded };
+}
+
+/** Reminders start off: arming someone else's phone isn't ours to do. */
+function insertSharedTask(householdId: string, task: SharedTask) {
+  db.runSync(
+    `INSERT INTO tasks (name, energyCost, category, timeOfDay, scheduleType, daysOfWeek, intervalDays, isEssential, icon, isRecurring, reminderEnabled, reminderTime, createdAt, householdId, sharedId)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`,
+    [
+      task.name,
+      task.energyCost,
+      task.category,
+      task.timeOfDay,
+      task.scheduleType,
+      JSON.stringify(task.daysOfWeek),
+      task.intervalDays,
+      task.isEssential ? 1 : 0,
+      task.icon,
+      task.scheduleType === "once" ? 0 : 1,
+      new Date().toISOString(),
+      householdId,
+      task.sharedId,
+    ]
+  );
+}
+
+/**
+ * Takes a housemate's version of a shared task's definition.
+ *
+ * `reminderEnabled` and `reminderTime` are pointedly left alone: those are this
+ * member's own arrangement with their own phone, and a sync of the shared list
+ * must not silence or create their reminders.
+ */
+function updateSharedTask(task: SharedTask) {
+  db.runSync(
+    `UPDATE tasks SET name = ?, energyCost = ?, category = ?, timeOfDay = ?, scheduleType = ?, daysOfWeek = ?, intervalDays = ?, isEssential = ?, icon = ?, isRecurring = ?
+     WHERE sharedId = ?`,
+    [
+      task.name,
+      task.energyCost,
+      task.category,
+      task.timeOfDay,
+      task.scheduleType,
+      JSON.stringify(task.daysOfWeek),
+      task.intervalDays,
+      task.isEssential ? 1 : 0,
+      task.icon,
+      task.scheduleType === "once" ? 0 : 1,
+      task.sharedId,
+    ]
+  );
+}
+
 // ---- Backup / restore ----
 
 export function exportSnapshot(): DatabaseSnapshot {
@@ -491,6 +857,7 @@ export function exportSnapshot(): DatabaseSnapshot {
     dailyBudgets: db.getAllSync<any>(`SELECT * FROM daily_budgets ORDER BY date`),
     settings: db.getAllSync<any>(`SELECT * FROM settings ORDER BY key`),
     dayLogs: db.getAllSync<any>(`SELECT * FROM day_logs ORDER BY date`),
+    household: db.getAllSync<any>(`SELECT * FROM household`),
   };
 }
 
@@ -509,6 +876,12 @@ export function restoreSnapshot(snapshot: DatabaseSnapshot) {
     db.runSync(`DELETE FROM daily_budgets`);
     db.runSync(`DELETE FROM settings`);
     db.runSync(`DELETE FROM day_logs`);
+    db.runSync(`DELETE FROM household`);
+
+    // Two tasks claiming the same shared identity would breach the unique index
+    // and abort the whole restore, so a second claim is demoted to a personal
+    // task rather than losing the backup.
+    const claimedSharedIds = new Set<string>();
 
     for (const t of snapshot.tasks) {
       const daysOfWeek =
@@ -524,9 +897,21 @@ export function restoreSnapshot(snapshot: DatabaseSnapshot) {
             ? "daily"
             : "weekdays";
 
+      // Backups predating households carry neither field; a shared task needs
+      // both to stay shared, so a half-populated pair falls back to personal.
+      const sharedId =
+        typeof t.sharedId === "string" &&
+        t.sharedId.length > 0 &&
+        typeof t.householdId === "string" &&
+        t.householdId.length > 0 &&
+        !claimedSharedIds.has(t.sharedId)
+          ? t.sharedId
+          : null;
+      if (sharedId !== null) claimedSharedIds.add(sharedId);
+
       db.runSync(
-        `INSERT INTO tasks (id, name, energyCost, category, timeOfDay, scheduleType, daysOfWeek, intervalDays, isEssential, icon, isRecurring, reminderEnabled, reminderTime, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks (id, name, energyCost, category, timeOfDay, scheduleType, daysOfWeek, intervalDays, isEssential, icon, isRecurring, reminderEnabled, reminderTime, createdAt, householdId, sharedId)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           t.id,
           t.name,
@@ -542,18 +927,34 @@ export function restoreSnapshot(snapshot: DatabaseSnapshot) {
           t.reminderEnabled ? 1 : 0,
           t.reminderTime ?? null,
           t.createdAt ?? new Date().toISOString(),
+          sharedId === null ? null : t.householdId,
+          sharedId,
         ]
       );
     }
 
     for (const c of snapshot.completions) {
+      // The two attribution columns are null together or set together: a name
+      // without an id would read as another member's work that nothing could ever
+      // match, so a half-populated pair is completed from the name it does have.
+      const completedBy =
+        typeof c.completedBy === "string" && c.completedBy.length > 0 ? c.completedBy : null;
+      const completedById =
+        completedBy === null
+          ? null
+          : typeof c.completedById === "string" && c.completedById.length > 0
+            ? c.completedById
+            : `name:${completedBy}`;
+
       db.runSync(
-        `INSERT OR IGNORE INTO completions (taskId, date, completedAt, spoonsSpent) VALUES (?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO completions (taskId, date, completedAt, spoonsSpent, completedBy, completedById) VALUES (?, ?, ?, ?, ?, ?)`,
         [
           c.taskId,
           c.date,
           c.completedAt ?? new Date().toISOString(),
           typeof c.spoonsSpent === "number" ? c.spoonsSpent : null,
+          completedBy,
+          completedById,
         ]
       );
     }
@@ -579,6 +980,25 @@ export function restoreSnapshot(snapshot: DatabaseSnapshot) {
           typeof log.rating === "number" ? log.rating : null,
           log.note ?? null,
           log.updatedAt ?? new Date().toISOString(),
+        ]
+      );
+    }
+
+    // Also absent from older backups. Only the first row is taken: a device is in
+    // one household, and restoring a backup should put it back in the one it was
+    // in when the backup was written.
+    for (const h of (snapshot.household ?? []).slice(0, 1)) {
+      if (typeof h?.id !== "string" || typeof h?.name !== "string") continue;
+      db.runSync(
+        `INSERT OR REPLACE INTO household (id, name, memberId, memberName, createdAt) VALUES (?, ?, ?, ?, ?)`,
+        [
+          h.id,
+          h.name,
+          // A membership without a member id could never be told apart from a
+          // housemate's work, so one is minted rather than left empty.
+          typeof h.memberId === "string" && h.memberId.length > 0 ? h.memberId : randomId(),
+          typeof h.memberName === "string" && h.memberName.length > 0 ? h.memberName : "Me",
+          h.createdAt ?? new Date().toISOString(),
         ]
       );
     }

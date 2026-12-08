@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, View } from "react-native";
+import { useFocusEffect, useNavigation } from "@react-navigation/native";
 
 import { applyBackup, exportBackup, pickBackup } from "../backup";
+import { getHousehold } from "../db/database";
 import { describeBundle, describeRuntime } from "../components/BuildBadge";
 import { useScreenPadding } from "../hooks/useScreenPadding";
 import { syncAllReminders } from "../reminders";
@@ -37,11 +39,20 @@ const APPEARANCE_OPTIONS: { value: ThemePreference; label: string }[] = [
 
 export default function SettingsScreen() {
   const styles = useThemedStyles(createStyles);
+  const navigation = useNavigation<any>();
   const { palette, preference, setPreference } = useTheme();
   const { paddingTop, paddingBottom } = useScreenPadding();
   const [busy, setBusy] = useState<"export" | "import" | "update" | "summary" | null>(null);
   const [progress, setProgress] = useState<ProgressStyle>(getProgressStyle);
   const [statusEnabled, setStatusEnabled] = useState(isStatusNotificationEnabled);
+  const [household, setHousehold] = useState(getHousehold);
+
+  // Re-read on focus so coming back from the Household screen shows the change.
+  useFocusEffect(
+    useCallback(() => {
+      setHousehold(getHousehold());
+    }, [])
+  );
 
   const connectSleep = async () => {
     const availability = await getHealthAvailability();
@@ -166,6 +177,8 @@ export default function SettingsScreen() {
       console.warn("Reminder resync after restore failed:", err);
     }
     setBusy(null);
+    // A backup carries its household membership, so this section may have changed.
+    setHousehold(getHousehold());
     Alert.alert("Restored", "Your data has been replaced from the backup.");
   };
 
@@ -203,6 +216,23 @@ export default function SettingsScreen() {
       </Text>
       <Pressable style={styles.buttonSecondary} onPress={() => void connectSleep()}>
         <Text style={styles.buttonSecondaryText}>Connect sleep data</Text>
+      </Pressable>
+
+      <View style={styles.divider} />
+
+      <Text style={styles.sectionLabel}>Household</Text>
+      <Text style={styles.sectionBody}>
+        {household === null
+          ? "Share a task list with the people you live with, so a chore one of you does is done for all of you."
+          : `Sharing a list with ${household.name} as ${household.memberName}.`}
+      </Text>
+      <Pressable
+        style={styles.buttonSecondary}
+        onPress={() => navigation.navigate("Household")}
+      >
+        <Text style={styles.buttonSecondaryText}>
+          {household === null ? "Set up a household" : "Manage household"}
+        </Text>
       </Pressable>
 
       <View style={styles.divider} />

@@ -3,27 +3,44 @@
  * from here so there's exactly one place that decides what "today" looks like.
  */
 
-import { shiftDateString, weekDates } from "../utils/date";
+import { dateStringFromISO, shiftDateString, toDateString, weekDates } from "../utils/date";
 import { readSleepHours } from "../health";
 import { analyseSleep, SleepDay, SleepInsight } from "../utils/sleepInsight";
 import { SummaryInput, TaskSummaryLine } from "../utils/summaryReport";
-import { ProgressStyle, Task } from "../types";
 import {
+  buildHouseholdShare,
+  HOUSEHOLD_SHARE_WINDOW_DAYS,
+  HouseholdShareFile,
+  MergeOutcome,
+  planMerge,
+  randomId,
+} from "../utils/householdFormat";
+import { Household, ProgressStyle, Task } from "../types";
+import {
+  applyHouseholdMerge,
   DEFAULT_BUDGET_KEY,
   getAllTasks,
   getBudgetForDate,
+  getCompletedByForDate,
   getCompletionCountsByTask,
   getDayLogsBetween,
+  getHousehold,
+  getKnownSharedIds,
   getLoggedCostStats,
+  getOwnCompletedDatesByTask,
+  getSharedCompletions,
+  getSharedTasks,
   getSpoonsSpentForDate,
   getEnergySpentByCategory,
   getCompletedDatesByTask,
   getCompletionsForDate,
   getEnergyByDate,
   getSetting,
+  leaveHousehold,
   markCheckedIn,
   materializeBudgetForDate,
   PROGRESS_STYLE_KEY,
+  setHousehold,
   STATUS_NOTIFICATION_KEY,
   setBudgetForDate,
   setSetting,
@@ -78,7 +95,9 @@ export function loadDayStatus(date: string): DayStatus {
     budget: materializeBudgetForDate(date, getDefaultBudget()),
     completedTaskIds: new Set(getCompletionsForDate(date)),
     completedDatesByTask: getCompletedDatesByTask(),
+    ownCompletedDatesByTask: getOwnCompletedDatesByTask(),
     spoonsSpentByTask: getSpoonsSpentForDate(date),
+    completedByOther: getCompletedByForDate(date),
   });
 }
 
@@ -97,7 +116,9 @@ export function previewDayStatus(date: string): DayStatus {
     budget: getBudgetForDate(date) ?? getDefaultBudget(),
     completedTaskIds: new Set(getCompletionsForDate(date)),
     completedDatesByTask: getCompletedDatesByTask(),
+    ownCompletedDatesByTask: getOwnCompletedDatesByTask(),
     spoonsSpentByTask: getSpoonsSpentForDate(date),
+    completedByOther: getCompletedByForDate(date),
   });
 }
 
@@ -269,6 +290,131 @@ function describeScheduleForReport(task: Task): string {
     case "once":
       return `one-off · ${cost}`;
   }
+}
+
+// ---- Household ----
+
+/** Fallback label so a completion always says who did it, even if a name was skipped. */
+export const FALLBACK_MEMBER_NAME = "Me";
+
+/**
+ * Starts a household on this device. The id is generated here and then only ever
+ * travels in share files — it's what ties everyone's copy of the list together.
+ */
+export function createHousehold(name: string, memberName: string): Household {
+  const household: Household = {
+    id: randomId(),
+    name: name.trim() || "Our household",
+    // Opaque and separate from the display name, so a rename doesn't orphan this
+    // member's completions and two housemates sharing a name stay distinct.
+    memberId: randomId(),
+    memberName: memberName.trim() || FALLBACK_MEMBER_NAME,
+    createdAt: new Date().toISOString(),
+  };
+  setHousehold(household);
+  return household;
+}
+
+/**
+ * Everything a housemate needs: who this is, the shared list as it currently
+ * stands, and every completion of it. Null when this device isn't in a household.
+ *
+ * The whole list goes every time rather than a delta. There's no reliable shared
+ * clock to compute a delta against, and at household-chore scale the full set is
+ * a few hundred rows.
+ */
+export function buildShareForHousehold(sharedAt: string): HouseholdShareFile | null {
+  const household = getHousehold();
+  if (!household) return null;
+
+  const from = shiftDateString(
+    dateStringFromISO(sharedAt, toDateString(new Date())),
+    -(HOUSEHOLD_SHARE_WINDOW_DAYS - 1)
+  );
+
+  return buildHouseholdShare({
+    household: { id: household.id, name: household.name },
+    sharedBy: household.memberName,
+    sharedById: household.memberId,
+    tasks: getSharedTasks(household.id),
+    completions: getSharedCompletions(
+      household.id,
+      { id: household.memberId, name: household.memberName },
+      from
+    ),
+    sharedAt,
+  });
+}
+
+export type ApplyShareResult =
+  | { ok: true; joined: boolean; outcome: MergeOutcome }
+  | { ok: false; error: string };
+
+/**
+ * Applies a housemate's share file: joins the household if this device isn't in
+ * one yet, then merges the shared list and its completions.
+ *
+ * A file for a *different* household is refused rather than quietly swapped in.
+ * Switching would strand the tasks and history of the household being left, and
+ * that has to be a deliberate act on the Household screen.
+ */
+export function applyHouseholdShare(
+  file: HouseholdShareFile,
+  memberName: string
+): ApplyShareResult {
+  const current = getHousehold();
+
+  if (current && current.id !== file.household.id) {
+    return {
+      ok: false,
+      error: `This device is in "${current.name}", and that file is for "${file.household.name}". Leave your current household first.`,
+    };
+  }
+
+  const joined = current === null;
+  const me: Household =
+    current ?? {
+      id: file.household.id,
+      name: file.household.name,
+      memberId: randomId(),
+      memberName: memberName.trim() || FALLBACK_MEMBER_NAME,
+      createdAt: new Date().toISOString(),
+    };
+
+  if (joined) setHousehold(me);
+
+  const plan = planMerge(file, { knownTaskIds: getKnownSharedIds(), memberId: me.memberId });
+
+  // A malformed file must not be able to take the screen down with it. The merge
+  // runs in one transaction, so a failure here has already rolled back and left
+  // the shared list exactly as it was; all that's left is to say so.
+  try {
+    return {
+      ok: true,
+      joined,
+      outcome: applyHouseholdMerge(file.household.id, plan, {
+        id: file.sharedById,
+        name: file.sharedBy,
+      }),
+    };
+  } catch (err) {
+    // Membership is written before the merge, so a failed join has to be undone
+    // too — otherwise someone is left in a household with none of its list.
+    if (joined) leaveHousehold();
+    return {
+      ok: false,
+      error: `Nothing was changed — that file couldn't be merged. ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    };
+  }
+}
+
+/** The shared list as rows, for the Household screen's summary. */
+export function loadHouseholdTasks(): Task[] {
+  const household = getHousehold();
+  if (!household) return [];
+  return getAllTasks().filter((task) => task.householdId === household.id);
 }
 
 /**
