@@ -68,6 +68,19 @@ export interface SharedCompletion {
   completedBy: string;
 }
 
+/**
+ * How to reach the household's sync worker, when it has one.
+ *
+ * This is why a share file is enough to join a syncing household: the recipient
+ * gets the endpoint and key by opening the file, and never types either. It also
+ * makes the file secret-bearing — anyone holding it can read and write the
+ * household's list — which is the tradeoff for not having accounts.
+ */
+export interface SharedSyncConfig {
+  endpoint: string;
+  key: string;
+}
+
 export interface HouseholdShareFile {
   app: typeof HOUSEHOLD_APP_ID;
   formatVersion: number;
@@ -79,6 +92,13 @@ export interface HouseholdShareFile {
   sharedById: string;
   tasks: SharedTask[];
   completions: SharedCompletion[];
+  /**
+   * Absent on files from a household that shares by file only, and on every file
+   * written before sync existed. Optional rather than versioned on purpose: a
+   * reader that ignores it still merges the file correctly, so adding it did not
+   * need a HOUSEHOLD_FORMAT_VERSION bump.
+   */
+  sync?: SharedSyncConfig;
 }
 
 export type HouseholdParseResult =
@@ -119,6 +139,20 @@ export function randomId(length: number = 12, random: () => number = Math.random
  */
 export const HOUSEHOLD_SHARE_WINDOW_DAYS = 120;
 
+/**
+ * Length of a sync key, which is the sole credential for a household's data.
+ *
+ * 20 characters of ID_ALPHABET is about 99 bits — far past guessing, and past
+ * the worker's 24-character floor once you count the hyphen-free alphabet. The
+ * household id stays 12 because it is meant to be read aloud; this never is.
+ */
+export const SYNC_KEY_LENGTH = 20;
+
+/** A fresh sync key. `random` is injectable so tests aren't asserting on luck. */
+export function randomSyncKey(random: () => number = Math.random): string {
+  return randomId(SYNC_KEY_LENGTH, random);
+}
+
 export function buildHouseholdShare(input: {
   household: SharedHousehold;
   sharedBy: string;
@@ -126,6 +160,7 @@ export function buildHouseholdShare(input: {
   tasks: SharedTask[];
   completions: SharedCompletion[];
   sharedAt: string;
+  sync?: SharedSyncConfig | null;
 }): HouseholdShareFile {
   return {
     app: HOUSEHOLD_APP_ID,
@@ -136,6 +171,9 @@ export function buildHouseholdShare(input: {
     sharedById: input.sharedById,
     tasks: input.tasks,
     completions: input.completions,
+    // Omitted entirely rather than written as null, so a file-only household's
+    // share file carries no empty sync block to puzzle over.
+    ...(input.sync ? { sync: input.sync } : {}),
   };
 }
 
@@ -225,6 +263,7 @@ export function parseHouseholdShare(text: string): HouseholdParseResult {
   }
 
   const sharedBy = typeof candidate.sharedBy === "string" ? candidate.sharedBy : "a housemate";
+  const sync = normaliseSyncConfig(candidate.sync);
 
   const completions: SharedCompletion[] = [];
   for (const completion of candidate.completions) {
@@ -245,8 +284,41 @@ export function parseHouseholdShare(text: string): HouseholdParseResult {
       sharedById: memberIdFrom(candidate.sharedById, sharedBy),
       tasks,
       completions,
+      ...(sync ? { sync } : {}),
     },
   };
+}
+
+/**
+ * Validates an incoming sync config, or returns null to leave the recipient on
+ * file-only sharing.
+ *
+ * Dropped rather than rejected: a file whose sync block is unusable is still a
+ * perfectly good task list, and refusing it outright would leave someone unable
+ * to sync at all rather than merely unable to sync automatically.
+ *
+ * HTTPS IS REQUIRED. The sync key travels in an Authorization header, so an
+ * http endpoint would hand it to anyone on the network — and this URL arrives
+ * inside a file from outside the app, which is precisely the input that must not
+ * be trusted to be benign.
+ */
+export function normaliseSyncConfig(raw: unknown): SharedSyncConfig | null {
+  if (typeof raw !== "object" || raw === null) return null;
+
+  const candidate = raw as Partial<SharedSyncConfig>;
+  if (typeof candidate.endpoint !== "string" || typeof candidate.key !== "string") return null;
+  if (candidate.key.length < SYNC_KEY_LENGTH) return null;
+
+  let url: URL;
+  try {
+    url = new URL(candidate.endpoint);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+
+  // Stored without a trailing slash so sync.ts can append paths unconditionally.
+  return { endpoint: candidate.endpoint.replace(/\/+$/, ""), key: candidate.key };
 }
 
 /**
@@ -319,7 +391,10 @@ function normaliseSharedCompletion(
 export function describeHouseholdShare(file: HouseholdShareFile): string {
   const tasks = `${file.tasks.length} shared task${file.tasks.length === 1 ? "" : "s"}`;
   const when = file.sharedAt ? file.sharedAt.slice(0, 10) : "an unknown date";
-  return `"${file.household.name}" — ${tasks}, shared by ${file.sharedBy} on ${when}`;
+  const line = `"${file.household.name}" — ${tasks}, shared by ${file.sharedBy} on ${when}`;
+  // Said out loud because accepting this file is also what points the app at a
+  // server, and that shouldn't happen silently just because a list came with it.
+  return file.sync ? `${line}\n\nThis household syncs over the internet.` : line;
 }
 
 /** A completion ready to insert, with attribution resolved against this device. */

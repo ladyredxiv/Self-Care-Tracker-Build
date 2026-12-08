@@ -42,6 +42,7 @@ import { getDayLog, setDayReflection } from "../db/database";
 import { useScreenPadding } from "../hooks/useScreenPadding";
 import { clearReminderForCompletion, syncRemindersForTask } from "../reminders";
 import { refreshStatusNotification } from "../statusRefresh";
+import { onSyncApplied } from "../sync";
 import { Palette, useTheme, useThemedStyles } from "../theme";
 import { DayLog, DayRating, ProgressStyle, TaskWithStatus, TimeOfDay } from "../types";
 import { formatTimeLabel } from "../utils/time";
@@ -121,6 +122,11 @@ export default function HomeScreen() {
     });
     return () => subscription.remove();
   }, []);
+
+  // A household sync lands a moment AFTER the foreground reload above, so that
+  // one can't show what it brought in. Without this, a chore your housemate
+  // ticked would sit in the database unseen until you navigated away and back.
+  useEffect(() => onSyncApplied(() => setRefreshKey((key) => key + 1)), []);
 
   const saveBudget = () => {
     const value = parseInt(budgetInput, 10);

@@ -86,6 +86,10 @@ export function initDatabase() {
   ensureColumn("completions", "completedBy", "TEXT");
   ensureColumn("completions", "completedById", "TEXT");
   ensureMemberId();
+  // Null on every existing household, which is exactly right: a household that
+  // predates sync is a file-sharing household until someone sets sync up.
+  ensureColumn("household", "syncEndpoint", "TEXT");
+  ensureColumn("household", "syncKey", "TEXT");
   migrateCompletionSpoons();
   migrateToScheduleTypes();
   enforceOneCompletionPerTaskPerDay();
@@ -628,16 +632,33 @@ export function setHousehold(household: Household) {
   db.withTransactionSync(() => {
     db.runSync(`DELETE FROM household`);
     db.runSync(
-      `INSERT INTO household (id, name, memberId, memberName, createdAt) VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO household (id, name, memberId, memberName, createdAt, syncEndpoint, syncKey)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         household.id,
         household.name,
         household.memberId,
         household.memberName,
         household.createdAt,
+        household.syncEndpoint,
+        household.syncKey,
       ]
     );
   });
+}
+
+/**
+ * Turns network sync on for this household, or off again when both are null.
+ *
+ * Separate from updateHousehold because this is the one household change that
+ * has to reach the other devices: the endpoint and key are what they need to
+ * find each other, so they ride along in every share file from here on.
+ */
+export function setHouseholdSync(sync: { endpoint: string; key: string } | null) {
+  db.runSync(`UPDATE household SET syncEndpoint = ?, syncKey = ?`, [
+    sync?.endpoint ?? null,
+    sync?.key ?? null,
+  ]);
 }
 
 /**
@@ -680,6 +701,10 @@ function rowToHousehold(row: any): Household {
     memberId: row.memberId,
     memberName: row.memberName,
     createdAt: row.createdAt,
+    // Normalised to null rather than passed through: the columns are nullable and
+    // an empty string from a hand-edited row must not read as "sync is set up".
+    syncEndpoint: typeof row.syncEndpoint === "string" && row.syncEndpoint ? row.syncEndpoint : null,
+    syncKey: typeof row.syncKey === "string" && row.syncKey ? row.syncKey : null,
   };
 }
 
@@ -990,7 +1015,9 @@ export function restoreSnapshot(snapshot: DatabaseSnapshot) {
     for (const h of (snapshot.household ?? []).slice(0, 1)) {
       if (typeof h?.id !== "string" || typeof h?.name !== "string") continue;
       db.runSync(
-        `INSERT OR REPLACE INTO household (id, name, memberId, memberName, createdAt) VALUES (?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO household
+           (id, name, memberId, memberName, createdAt, syncEndpoint, syncKey)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [
           h.id,
           h.name,
@@ -999,6 +1026,15 @@ export function restoreSnapshot(snapshot: DatabaseSnapshot) {
           typeof h.memberId === "string" && h.memberId.length > 0 ? h.memberId : randomId(),
           typeof h.memberName === "string" && h.memberName.length > 0 ? h.memberName : "Me",
           h.createdAt ?? new Date().toISOString(),
+          // Restored together or not at all. Dropping them would silently put a
+          // syncing device back on file-only sharing, which looks exactly like
+          // sync having broken; keeping only one of the pair is unusable.
+          typeof h.syncEndpoint === "string" && h.syncEndpoint && typeof h.syncKey === "string" && h.syncKey
+            ? h.syncEndpoint
+            : null,
+          typeof h.syncEndpoint === "string" && h.syncEndpoint && typeof h.syncKey === "string" && h.syncKey
+            ? h.syncKey
+            : null,
         ]
       );
     }

@@ -21,6 +21,7 @@ import { pickHouseholdShare, shareHousehold } from "../household";
 import { useScreenPadding } from "../hooks/useScreenPadding";
 import { syncAllReminders } from "../reminders";
 import { refreshStatusNotification } from "../statusRefresh";
+import { disableSync, enableSync, rotateSyncKey, syncChangedAnything, syncNow } from "../sync";
 import { Palette, useTheme, useThemedStyles } from "../theme";
 import { Household, Task } from "../types";
 import { describeMerge, HouseholdShareFile } from "../utils/householdFormat";
@@ -34,12 +35,14 @@ export default function HouseholdScreen() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [householdName, setHouseholdName] = useState("");
   const [memberName, setMemberName] = useState("");
-  const [busy, setBusy] = useState<"share" | "sync" | null>(null);
+  const [busy, setBusy] = useState<"share" | "sync" | "network" | null>(null);
+  const [endpointInput, setEndpointInput] = useState("");
 
   const load = useCallback(() => {
     const current = getHousehold();
     setHouseholdState(current);
     setTasks(loadHouseholdTasks());
+    if (current?.syncEndpoint) setEndpointInput(current.syncEndpoint);
     // Only seeds the inputs when there's something to seed from, so a half-typed
     // name isn't wiped by coming back to the screen.
     if (current) {
@@ -108,18 +111,114 @@ export default function HouseholdScreen() {
       return;
     }
 
-    // The shared list just changed, so reminders for it and the ongoing readout
-    // are both out of date.
+    await refreshAfterMerge();
+
+    setBusy(null);
+    load();
+    Alert.alert("Household synced", describeMerge(applied.outcome, applied.joined));
+  };
+
+  /**
+   * The shared list just changed, so reminders for it and the ongoing readout are
+   * both out of date. Shared by the file route and the network route, which have
+   * exactly the same obligation after a merge.
+   */
+  const refreshAfterMerge = async () => {
     try {
       await syncAllReminders();
       await refreshStatusNotification();
     } catch (err) {
       console.warn("Resync after household merge failed:", err);
     }
+  };
 
+  const setUpSync = () => {
+    const result = enableSync(endpointInput);
+    if (!result.ok) {
+      Alert.alert("Couldn't set sync up", result.error);
+      return;
+    }
+    load();
+    Alert.alert(
+      "Sync is on",
+      "This device will sync whenever you open the app. Send your list to everyone else in the household — the address and key travel inside the file, so nobody has to type them."
+    );
+  };
+
+  const runSync = async () => {
+    setBusy("network");
+    const result = await syncNow();
+    if (syncChangedAnything(result)) await refreshAfterMerge();
     setBusy(null);
     load();
-    Alert.alert("Household synced", describeMerge(applied.outcome, applied.joined));
+
+    if (result.status === "not-configured") {
+      Alert.alert("Sync isn't set up", "Add your sync address below first.");
+      return;
+    }
+    if (result.status === "error") {
+      Alert.alert("Couldn't sync", result.error);
+      return;
+    }
+
+    // Warnings are shown rather than swallowed: the usual cause is one housemate's
+    // snapshot being for a different household, which nobody can fix unseen.
+    const detail = result.warnings.length > 0 ? `\n\n${result.warnings.join("\n")}` : "";
+
+    // Reaching the server and finding nobody there is the one failure that looks
+    // exactly like success. It happens when two people each set sync up on their
+    // own phone: both generate their own key, so both sync happily to a place the
+    // other one isn't. Saying it plainly is the only way anyone finds that out.
+    const alone =
+      result.pulled === 0
+        ? "\n\nNobody else's list is on the server yet. If your housemates think they've set sync up too, they each made their own key — send them your list and opening it will put you all on the same one."
+        : "";
+
+    Alert.alert("Synced", `${describeMerge(result.outcome, false)}${detail}${alone}`);
+  };
+
+  const confirmRotateKey = () => {
+    Alert.alert(
+      "Make a new sync key?",
+      "Use this if the old key got somewhere it shouldn't have. Everyone else stops syncing until you send them your list again with the new key in it.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "New key",
+          style: "destructive",
+          onPress: () => {
+            const result = rotateSyncKey();
+            if (!result.ok) {
+              Alert.alert("Couldn't make a new key", result.error);
+              return;
+            }
+            load();
+            Alert.alert("New key made", "Send your list to everyone again to bring them back in.");
+          },
+        },
+      ]
+    );
+  };
+
+  const confirmDisableSync = () => {
+    Alert.alert(
+      "Turn sync off?",
+      "This device stops syncing over the internet and its copy is removed from the server. Your tasks and history stay exactly as they are, and you can still share lists by file.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Turn off",
+          style: "destructive",
+          onPress: () => {
+            setBusy("network");
+            void disableSync().finally(() => {
+              setBusy(null);
+              load();
+            });
+          },
+        },
+      ]
+    );
   };
 
   const confirmLeave = () => {
@@ -239,11 +338,86 @@ export default function HouseholdScreen() {
           <View style={styles.divider} />
 
           <Text style={styles.groupHeading}>Keeping in step</Text>
-          <Text style={styles.sectionBody}>
-            Spoons has no account and no server, so sharing goes through files rather
-            than happening by itself. Send your list after you change or finish
-            something, and open theirs to pick up what they've done.
-          </Text>
+
+          {household.syncEndpoint ? (
+            <>
+              <Text style={styles.sectionBody}>
+                Syncing automatically whenever you open the app. Nothing arrives while
+                the app is shut — Spoons has no push notifications — so the list is up
+                to date from the moment you look at it, not before.
+              </Text>
+
+              <Pressable
+                style={[styles.button, busy !== null && styles.buttonDisabled]}
+                disabled={busy !== null}
+                onPress={() => void runSync()}
+              >
+                <Text style={styles.buttonText}>
+                  {busy === "network" ? "Syncing…" : "Sync now"}
+                </Text>
+              </Pressable>
+
+              <Text style={styles.hint}>{household.syncEndpoint}</Text>
+
+              <Pressable
+                style={[styles.buttonSecondary, busy !== null && styles.buttonDisabled]}
+                disabled={busy !== null}
+                onPress={confirmRotateKey}
+              >
+                <Text style={styles.buttonSecondaryText}>Make a new sync key</Text>
+              </Pressable>
+
+              <Pressable
+                style={[styles.buttonSecondary, busy !== null && styles.buttonDisabled]}
+                disabled={busy !== null}
+                onPress={confirmDisableSync}
+              >
+                <Text style={styles.buttonSecondaryText}>Turn sync off</Text>
+              </Pressable>
+
+              <View style={styles.divider} />
+
+              <Text style={styles.groupHeading}>Or share a file</Text>
+              <Text style={styles.sectionBody}>
+                Still here, and still how someone joins: the sync address and key travel
+                inside the file, so whoever opens it is set up without typing either.
+              </Text>
+            </>
+          ) : (
+            <>
+              <Text style={styles.sectionBody}>
+                Sharing goes through files: send your list after you change or finish
+                something, and open theirs to pick up what they've done.
+              </Text>
+
+              <Text style={styles.label}>Sync address (optional)</Text>
+              <Text style={styles.hint}>
+                If you've set up a sync worker, paste its address here and the list keeps
+                itself in step whenever you open the app. See server/README.md in the
+                project for the four commands that set one up. Leave this empty to keep
+                sharing by file.
+              </Text>
+              <TextInput
+                style={styles.input}
+                value={endpointInput}
+                onChangeText={setEndpointInput}
+                placeholder="https://spoons-sync.example.workers.dev"
+                placeholderTextColor={palette.textMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="url"
+              />
+              <Pressable
+                style={[styles.buttonSecondary, busy !== null && styles.buttonDisabled]}
+                disabled={busy !== null || endpointInput.trim().length === 0}
+                onPress={setUpSync}
+              >
+                <Text style={styles.buttonSecondaryText}>Set up sync</Text>
+              </Pressable>
+
+              <View style={styles.divider} />
+            </>
+          )}
 
           <Pressable
             style={[styles.button, busy !== null && styles.buttonDisabled]}
@@ -268,6 +442,9 @@ export default function HouseholdScreen() {
           <Text style={styles.caution}>
             Opening a housemate's list takes their version of the shared tasks. Your own
             tasks, reminders and spoon budget are never touched.
+            {household.syncEndpoint
+              ? " While sync is on, the file you send also carries the sync key — anyone who gets hold of it can read and change the household's list, so send it the way you'd send a password."
+              : ""}
           </Text>
 
           <View style={styles.divider} />

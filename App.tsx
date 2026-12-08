@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { AppState } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import * as Notifications from "expo-notifications";
 import { NavigationContainer } from "@react-navigation/native";
@@ -13,6 +14,7 @@ import {
 } from "./src/notifications";
 import { syncAllReminders, syncRemindersForTask } from "./src/reminders";
 import { refreshStatusNotification } from "./src/statusRefresh";
+import { isSyncConfigured, syncChangedAnything, syncNow } from "./src/sync";
 import {
   setupStatusNotification,
   STATUS_COMPLETE_ACTION_ID,
@@ -52,6 +54,7 @@ export default function App() {
   }, [ready]);
 
   useNotificationActions(ready);
+  useForegroundSync(ready);
 
   if (!ready) return null;
 
@@ -93,6 +96,58 @@ function ThemedNavigation() {
       <StatusBar style={isDark ? "light" : "dark"} />
     </NavigationContainer>
   );
+}
+
+/**
+ * Syncs the household list when the app opens and whenever it comes back to the
+ * foreground.
+ *
+ * This is the whole freshness story, by choice: no polling while open, and
+ * nothing at all while the app is closed — that would need FCM and Play
+ * Services, which AGENTS.md rules out. So the promise is "current whenever
+ * either of you opens the app", not "current within seconds".
+ *
+ * Failures are swallowed to a console warning. Being offline is the ordinary
+ * case, not an error worth interrupting someone's morning check-in over, and the
+ * next foreground simply tries again.
+ */
+function useForegroundSync(ready: boolean) {
+  // A sync takes a moment, and backgrounding and returning during one would
+  // otherwise start a second round that merges the same snapshots concurrently.
+  const running = useRef(false);
+
+  useEffect(() => {
+    if (!ready) return;
+
+    const run = async () => {
+      if (running.current || !isSyncConfigured()) return;
+      running.current = true;
+      try {
+        const result = await syncNow();
+        if (result.status === "error") {
+          console.warn("Household sync failed:", result.error);
+          return;
+        }
+        // Reminders cover shared tasks too, and the ongoing readout counts them,
+        // so both are stale the moment a merge changes the list.
+        if (syncChangedAnything(result)) {
+          await syncAllReminders();
+          await refreshStatusNotification();
+        }
+      } catch (err) {
+        console.warn("Household sync failed:", err);
+      } finally {
+        running.current = false;
+      }
+    };
+
+    void run();
+
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") void run();
+    });
+    return () => subscription.remove();
+  }, [ready]);
 }
 
 /**

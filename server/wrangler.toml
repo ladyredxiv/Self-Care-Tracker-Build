@@ -1,0 +1,24 @@
+# Spoons household sync worker.
+#
+# This is NOT part of the app bundle. It deploys separately with wrangler and is
+# the only piece of Spoons that runs anywhere other than the phone. See README.md
+# in this directory for the four commands that stand it up.
+
+name = "spoons-sync"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# Observability on: with two users there is no monitoring, so `wrangler tail`
+# plus a few days of logs is the whole debugging story.
+[observability]
+enabled = true
+
+[[d1_databases]]
+# worker.js reads this as env.DB. Deliberately NOT the "spoons_sync" binding name
+# wrangler suggests on creation — the binding is just what the code calls it, and
+# DB keeps worker.js readable.
+binding = "DB"
+database_name = "spoons-sync"
+# From `wrangler d1 create spoons-sync` on 2026-12-07. Not a secret: it
+# identifies the database but grants nothing without account credentials.
+database_id = "17e33284-f715-4e41-8224-78f32578cf29"

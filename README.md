@@ -14,11 +14,23 @@ same way — including "every N days since it was last done", which for a shared
 chore means since *anyone* in the household did it. Ticking a shared task off
 marks it done for everyone.
 
-Spoons has no account and no server: everything lives on the device. So that
-last part travels by file, the same route backups take — you send your list
-through the share sheet and your housemates open it, which merges their copy
-with yours. It is an explicit action rather than something that happens in the
-background, and a housemate's completion never counts against your own spoons.
+Spoons has no accounts, and a housemate's completion never counts against your
+own spoons. There are two ways to keep in step:
+
+**By file, which always works.** You send your list through the share sheet and
+your housemates open it, which merges their copy with yours. The same route
+backups take, no setup, nothing leaves your phone except the file you send.
+
+**Over the network, if you set a worker up.** `server/` holds a ~30-line
+Cloudflare Worker you deploy once (four commands, free tier). Paste its address
+into Settings → Household and the list syncs itself whenever anyone opens the
+app. The address and key travel inside the share file, so everyone else is set
+up just by joining.
+
+Either way, syncing is something that happens when you open the app, not in the
+background: Spoons has no push notifications at all, by design, so nothing
+arrives while the app is shut. See `server/README.md` for the setup commands and
+an honest account of what the worker can see.
 
 ## Running it locally
 

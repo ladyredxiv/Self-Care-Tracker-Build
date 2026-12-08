@@ -105,6 +105,23 @@ export interface Household {
   /** How this device's completions are labelled for the rest of the household. */
   memberName: string;
   createdAt: string;
+  /**
+   * Where this household's sync worker lives, or null for file-only sharing.
+   *
+   * Both sync fields are null together: either the household syncs over the
+   * network or it exchanges files, and a URL without a key is not a usable
+   * halfway state. See src/sync.ts.
+   */
+  syncEndpoint: string | null;
+  /**
+   * The household's shared sync secret.
+   *
+   * NOT the household id, which is built to be read aloud and screenshotted
+   * (see randomId's alphabet in utils/householdFormat.ts) and so is the opposite
+   * of a secret. This is generated separately, longer, and travels only inside
+   * share files.
+   */
+  syncKey: string | null;
 }
 
 export interface DailyBudget {

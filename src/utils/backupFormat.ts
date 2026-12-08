@@ -12,14 +12,25 @@ export const BACKUP_APP_ID = "spoons";
  * tasks.isEssential and allows a negative energyCost for restorative activities;
  * 5 added completions.spoonsSpent; 6 added tasks.icon; 7 added the household
  * table (with its memberId), tasks.householdId/sharedId and the
- * completions.completedBy/completedById pair.
+ * completions.completedBy/completedById pair; 8 added household.syncEndpoint and
+ * household.syncKey.
  *
  * Older backups still restore: restoreSnapshot derives scheduleType from the old
  * isRecurring and daysOfWeek pair, and treats missing dayLogs and household as
  * empty. The version check exists to stop a NEWER file being fed to a build that
  * predates those columns, where the extra data would be silently dropped.
+ *
+ * 8 is exactly that case, which is why it's a bump rather than a quiet addition:
+ * a build without the sync columns restores a syncing household as a file-only
+ * one and says nothing, and "sync stopped working after I restored a backup" is
+ * a miserable thing to debug.
+ *
+ * NOTE: from 8, a backup of a syncing household contains its sync key, which is
+ * the only credential for the household's data on the worker. Backups were
+ * already a full copy of someone's history; this makes them worth treating like
+ * a password too.
  */
-export const BACKUP_FORMAT_VERSION = 7;
+export const BACKUP_FORMAT_VERSION = 8;
 
 export interface BackupFile {
   app: typeof BACKUP_APP_ID;

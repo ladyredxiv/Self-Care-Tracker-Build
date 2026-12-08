@@ -41,6 +41,7 @@ import {
   materializeBudgetForDate,
   PROGRESS_STYLE_KEY,
   setHousehold,
+  setHouseholdSync,
   STATUS_NOTIFICATION_KEY,
   setBudgetForDate,
   setSetting,
@@ -310,6 +311,10 @@ export function createHousehold(name: string, memberName: string): Household {
     memberId: randomId(),
     memberName: memberName.trim() || FALLBACK_MEMBER_NAME,
     createdAt: new Date().toISOString(),
+    // A new household shares by file until someone sets sync up on the Household
+    // screen. Nothing here should quietly point a device at a server.
+    syncEndpoint: null,
+    syncKey: null,
   };
   setHousehold(household);
   return household;
@@ -343,6 +348,12 @@ export function buildShareForHousehold(sharedAt: string): HouseholdShareFile | n
       from
     ),
     sharedAt,
+    // Both or neither — a URL with no key can't be used, and a key with no URL
+    // has nowhere to go. See Household.syncEndpoint.
+    sync:
+      household.syncEndpoint && household.syncKey
+        ? { endpoint: household.syncEndpoint, key: household.syncKey }
+        : null,
   });
 }
 
@@ -379,9 +390,22 @@ export function applyHouseholdShare(
       memberId: randomId(),
       memberName: memberName.trim() || FALLBACK_MEMBER_NAME,
       createdAt: new Date().toISOString(),
+      // Picked up from the file, which is how joining a syncing household works
+      // without anyone typing a URL or a key.
+      syncEndpoint: file.sync?.endpoint ?? null,
+      syncKey: file.sync?.key ?? null,
     };
 
   if (joined) setHousehold(me);
+  else if (file.sync) {
+    // Already a member, and the file carries sync details: take them, the same
+    // last-sync-wins rule the task definitions follow. This is what lets sync be
+    // switched on, or a key rotated, and reach everyone through one file.
+    //
+    // A file with NO sync block is left alone rather than treated as "turn sync
+    // off", because omission never means deletion anywhere else in this merge.
+    setHouseholdSync({ endpoint: file.sync.endpoint, key: file.sync.key });
+  }
 
   const plan = planMerge(file, { knownTaskIds: getKnownSharedIds(), memberId: me.memberId });
 

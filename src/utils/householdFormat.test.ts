@@ -8,12 +8,15 @@ import {
   HOUSEHOLD_FORMAT_VERSION,
   HouseholdShareFile,
   householdShareFileName,
+  normaliseSyncConfig,
   parseHouseholdShare,
   planMerge,
   randomId,
+  randomSyncKey,
   serializeHouseholdShare,
   SharedCompletion,
   SharedTask,
+  SYNC_KEY_LENGTH,
 } from "./householdFormat";
 
 const SHARED_AT = "2026-12-07T19:24:22.000Z";
@@ -366,5 +369,100 @@ describe("describeMerge", () => {
       describeMerge({ created: 0, updated: 0, completionsAdded: 0 }, false),
       "Synced: nothing new."
     );
+  });
+});
+
+describe("sync config in a share file", () => {
+  const SYNC = { endpoint: "https://spoons-sync.example.workers.dev", key: "a".repeat(SYNC_KEY_LENGTH) };
+
+  it("omits the sync block entirely for a file-only household", () => {
+    const file = buildHouseholdShare({
+      household: { id: "house1", name: "Flat 3" },
+      sharedBy: "Sam",
+      sharedById: SAM_ID,
+      tasks: [],
+      completions: [],
+      sharedAt: SHARED_AT,
+      sync: null,
+    });
+    // Absent rather than null, so a file-only household's file carries no empty
+    // block to puzzle over.
+    assert.equal("sync" in file, false);
+  });
+
+  it("carries sync details through a round trip, so joining by file sets sync up", () => {
+    const result = parseHouseholdShare(
+      serializeHouseholdShare(shareFile({ sync: SYNC }))
+    );
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.deepEqual(result.file.sync, SYNC);
+  });
+
+  it("says out loud that a household syncs over the internet", () => {
+    assert.match(describeHouseholdShare(shareFile({ sync: SYNC })), /syncs over the internet/);
+    assert.doesNotMatch(describeHouseholdShare(shareFile()), /syncs over the internet/);
+  });
+
+  it("still merges a file whose sync block is unusable", () => {
+    // Dropped, not rejected: a bad sync block is still a perfectly good task list.
+    const result = parseHouseholdShare(
+      serializeHouseholdShare(shareFile({ sync: { endpoint: "nonsense", key: SYNC.key } }))
+    );
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(result.file.sync, undefined);
+    assert.equal(result.file.tasks.length, 1);
+  });
+});
+
+describe("normaliseSyncConfig", () => {
+  const KEY = "b".repeat(SYNC_KEY_LENGTH);
+
+  it("accepts an https endpoint and strips trailing slashes", () => {
+    assert.deepEqual(normaliseSyncConfig({ endpoint: "https://host.dev//", key: KEY }), {
+      endpoint: "https://host.dev",
+      key: KEY,
+    });
+  });
+
+  it("refuses plain http, which would leak the key to the network", () => {
+    assert.equal(normaliseSyncConfig({ endpoint: "http://host.dev", key: KEY }), null);
+  });
+
+  it("refuses a short key, since the key is the household's only credential", () => {
+    assert.equal(normaliseSyncConfig({ endpoint: "https://host.dev", key: "tooshort" }), null);
+  });
+
+  it("refuses junk rather than throwing on it", () => {
+    for (const raw of [null, undefined, "https://host.dev", 42, {}, { endpoint: "https://host.dev" }]) {
+      assert.equal(normaliseSyncConfig(raw), null);
+    }
+  });
+});
+
+describe("randomSyncKey", () => {
+  /**
+   * MIN_KEY_LENGTH in server/worker.js. Duplicated here because the worker is a
+   * separate deploy unit that this project can't import from.
+   *
+   * This pairing has already failed once in the direction that matters: the
+   * worker floor was 24 while the app generated 20, so the worker rejected every
+   * key the app could produce and sync was impossible. The assertion below is
+   * the one that would have caught it — the original asserted `>= 20`, which is
+   * just SYNC_KEY_LENGTH restated and can never fail.
+   */
+  const WORKER_MIN_KEY_LENGTH = 20;
+
+  it("generates a key the worker will actually accept", () => {
+    assert.equal(randomSyncKey(() => 0).length, SYNC_KEY_LENGTH);
+    assert.ok(
+      SYNC_KEY_LENGTH >= WORKER_MIN_KEY_LENGTH,
+      `app generates ${SYNC_KEY_LENGTH}-character keys but the worker refuses anything under ${WORKER_MIN_KEY_LENGTH}`
+    );
+  });
+
+  it("draws from the same misreading-proof alphabet as every other id", () => {
+    assert.match(randomSyncKey(), /^[abcdefghjkmnpqrstuvwxyz23456789]+$/);
   });
 });
