@@ -67,7 +67,7 @@ export default function HomeScreen() {
   const route = useRoute();
   const isTaskList = route.name === "Tasks";
   const styles = useThemedStyles(createStyles);
-  const { paddingTop, paddingBottom } = useScreenPadding();
+  const { paddingTop } = useScreenPadding();
   const [today, setToday] = useState(todayDateString);
   const [refreshKey, setRefreshKey] = useState(0);
   const [budget, setBudget] = useState(0);
@@ -227,8 +227,13 @@ export default function HomeScreen() {
     return result;
   }, [tasks, isTaskList, taskFilter]);
 
-  return (
-    <View style={[styles.container, { paddingTop }]}>
+  // Everything above the rows rides in the list's header rather than sitting
+  // fixed above it: pinned, the cards left the list a short window on a phone,
+  // and none of them are worth the space once you're reading down the list.
+  // Passed as an element, not a component, so the budget input keeps focus
+  // across re-renders.
+  const listHeader = (
+    <>
       {isTaskList ? (
         <>
           <StorybookHeader title="Tasks" subtitle="Everything you're tracking" />
@@ -273,18 +278,35 @@ export default function HomeScreen() {
       )}
 
       {!isTaskList && !showCheckIn && <StartHere tasks={startHere} onComplete={(t) => complete(t)} />}
+    </>
+  );
 
+  return (
+    <View style={[styles.container, { paddingTop }]}>
       <SectionList
         sections={sections}
         keyExtractor={(item) => String(item.id)}
-        contentContainerStyle={[styles.listContent, { paddingBottom: 118 + paddingBottom }]}
+        contentContainerStyle={styles.listContent}
         stickySectionHeadersEnabled={false}
+        ListHeaderComponent={listHeader}
         ListEmptyComponent={
           <Text style={styles.emptyText}>
             No tasks scheduled for today yet. Add one below.
           </Text>
         }
-        ListFooterComponent={sections.length > 0 ? <RestingCat /> : null}
+        // In the footer rather than floating over the list: pinned to the
+        // bottom edge it covered whichever rows happened to be underneath it.
+        ListFooterComponent={
+          <>
+            <Pressable
+              style={styles.addButton}
+              onPress={() => navigation.navigate("TaskForm")}
+            >
+              <Text style={styles.addButtonText}>+ Add self-care task</Text>
+            </Pressable>
+            {sections.length > 0 ? <RestingCat /> : null}
+          </>
+        }
         renderSectionHeader={({ section }) => (
           <Text style={styles.sectionHeader}>{section.title}</Text>
         )}
@@ -300,12 +322,6 @@ export default function HomeScreen() {
         )}
       />
 
-      <Pressable
-        style={[styles.addButton, { bottom: paddingBottom + 82 }]}
-        onPress={() => navigation.navigate("TaskForm")}
-      >
-        <Text style={styles.addButtonText}>+ Add self-care task</Text>
-      </Pressable>
       <ActionSheet
         visible={sheetTask !== null}
         title={sheetTask?.name ?? ""}
@@ -474,7 +490,9 @@ const createStyles = (palette: Palette) =>
   },
   budgetRemaining: { fontSize: 16, fontWeight: "600", color: palette.textPrimary },
   budgetOver: { color: palette.warning },
-  listContent: { paddingHorizontal: 16, paddingBottom: 100 },
+  // No horizontal padding here: the gutter sits on the rows instead, so the
+  // header artwork in the list header can still run edge to edge.
+  listContent: { paddingBottom: 24 },
   filterRow: {
     flexDirection: "row",
     gap: 8,
@@ -494,10 +512,16 @@ const createStyles = (palette: Palette) =>
   filterChipSelected: { backgroundColor: palette.accent, borderColor: palette.accent },
   filterChipText: { fontSize: 13, fontWeight: "600", color: palette.textSecondary },
   filterChipTextSelected: { color: palette.onAccent },
-  emptyText: { color: palette.textMuted, textAlign: "center", marginTop: 24 },
+  emptyText: {
+    color: palette.textMuted,
+    textAlign: "center",
+    marginTop: 24,
+    marginHorizontal: 16,
+  },
   sectionHeader: {
     marginTop: 14,
     marginBottom: 6,
+    marginHorizontal: 16,
     color: palette.textMuted,
     fontSize: 12,
     fontWeight: "600",
@@ -513,6 +537,7 @@ const createStyles = (palette: Palette) =>
     borderRadius: 16,
     backgroundColor: palette.surface,
     marginBottom: 6,
+    marginHorizontal: 16,
     borderWidth: 1,
     borderColor: palette.borderSubtle,
   },
@@ -557,9 +582,8 @@ const createStyles = (palette: Palette) =>
   editDot: { width: 3.5, height: 3.5, borderRadius: 2, backgroundColor: palette.icon },
   editButtonText: { fontSize: 16, color: palette.icon },
   addButton: {
-    position: "absolute",
-    left: 16,
-    right: 16,
+    marginHorizontal: 16,
+    marginTop: 14,
     backgroundColor: palette.accent,
     borderRadius: 14,
     paddingVertical: 16,

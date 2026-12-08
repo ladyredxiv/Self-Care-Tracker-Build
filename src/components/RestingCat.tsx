@@ -19,7 +19,7 @@ const MAX_WIDTH = 320;
  * edges. Explicit numbers can't overflow.
  *
  * Hidden from screen readers: it carries no information, and announcing it would
- * just be noise between the last task and the add button.
+ * just be noise at the end of the list.
  */
 export default function RestingCat() {
   const { width } = useWindowDimensions();
