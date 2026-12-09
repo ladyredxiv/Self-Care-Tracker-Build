@@ -577,6 +577,19 @@ export function pickStartHere(
     .slice(0, limit);
 }
 
+/**
+ * Whether a task missed out on a spoon *because the budget ran out*.
+ *
+ * The `scheduledToday` term is the whole point. A task that isn't due today also
+ * carries `fitsRemainingBudget: false` — nothing allocates energy to work the day
+ * never asked for — so testing the budget flag alone marked every not-due task
+ * "over budget", which names the wrong reason and reads as a telling-off for
+ * skipping something that was never on today's list.
+ */
+export function isOverBudgetToday(task: TaskWithStatus): boolean {
+  return task.scheduledToday && !task.completedToday && !task.fitsRemainingBudget;
+}
+
 export type TaskFilter = "all" | "due" | "done" | "household";
 
 export const TASK_FILTER_LABELS: Record<TaskFilter, string> = {

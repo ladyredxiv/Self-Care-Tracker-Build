@@ -17,6 +17,7 @@ import {
   filterTasks,
   intervalDueFrom,
   isDueOn,
+  isOverBudgetToday,
   isRetiredOneOff,
   lastCompletionBefore,
   partialSpoons,
@@ -347,6 +348,62 @@ describe("pickStartHere", () => {
   it("respects a custom limit", () => {
     const tasks = [withStatus(1), withStatus(2), withStatus(3)];
     assert.equal(pickStartHere(tasks, 1).length, 1);
+  });
+});
+
+describe("isOverBudgetToday", () => {
+  const withStatus = (overrides: Partial<TaskWithStatus> = {}): TaskWithStatus => ({
+    ...makeTask({ id: 1 }),
+    completedToday: false,
+    completedByOther: null,
+    spoonsSpentToday: null,
+    fitsRemainingBudget: true,
+    scheduledToday: true,
+    streak: 0,
+    recentCompletions: 0,
+    daysWaiting: 0,
+    ...overrides,
+  });
+
+  it("is true for due work the budget has no room for", () => {
+    assert.equal(isOverBudgetToday(withStatus({ fitsRemainingBudget: false })), true);
+  });
+
+  it("is false for a task that simply isn't due today", () => {
+    assert.equal(
+      isOverBudgetToday(withStatus({ scheduledToday: false, fitsRemainingBudget: false })),
+      false
+    );
+  });
+
+  it("is false for due work that fits", () => {
+    assert.equal(isOverBudgetToday(withStatus()), false);
+  });
+
+  it("is false for anything already done, over budget or not", () => {
+    assert.equal(
+      isOverBudgetToday(withStatus({ completedToday: true, fitsRemainingBudget: false })),
+      false
+    );
+  });
+
+  it("agrees with buildDayStatus that a not-yet-due interval task isn't over budget", () => {
+    const task = makeTask({
+      id: 1,
+      scheduleType: "interval",
+      intervalDays: 3,
+      createdAt: CREATED,
+    });
+    const status = buildDayStatus({
+      date: SATURDAY,
+      budget: 5,
+      tasks: [task],
+      completedTaskIds: new Set(),
+      completedDatesByTask: new Map([[1, new Set([FRIDAY])]]),
+    });
+    assert.equal(status.tasks[0].scheduledToday, false);
+    assert.equal(status.tasks[0].fitsRemainingBudget, false);
+    assert.equal(isOverBudgetToday(status.tasks[0]), false);
   });
 });
 
