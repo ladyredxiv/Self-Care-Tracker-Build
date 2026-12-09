@@ -26,6 +26,7 @@ import RestingCat from "../components/RestingCat";
 import {
   filterTasks,
   groupByTimeOfDay,
+  isOverBudgetToday,
   partialSpoons,
   pickStartHere,
   TASK_FILTER_LABELS,
@@ -429,14 +430,18 @@ function TaskRow({
 }) {
   const styles = useThemedStyles(createStyles);
   const { palette } = useTheme();
-  const blocked = !task.completedToday && !task.fitsRemainingBudget;
+  const overBudget = isOverBudgetToday(task);
+  // Deliberately wider than overBudget: a not-due row stays dimmed too, so it
+  // doesn't invite a tap it won't answer. Which kind of unavailable it is comes
+  // from the section heading it sits under, not from a tag on the row.
+  const unavailable = !task.completedToday && !task.fitsRemainingBudget;
   return (
     <TouchableOpacity
       style={[
         styles.taskRow,
         task.energyCost < 0 && styles.taskRowRestorative,
         task.completedToday && styles.taskRowDone,
-        blocked && styles.taskRowBlocked,
+        unavailable && styles.taskRowUnavailable,
       ]}
       accessibilityRole="button"
       accessibilityLabel={`${task.name}, ${describeCost(task)}`}
@@ -473,7 +478,7 @@ function TaskRow({
           {task.daysWaiting}d waiting
         </Text>
       )}
-      {blocked && <Text style={styles.blockedTag}>over budget</Text>}
+      {overBudget && <Text style={styles.blockedTag}>over budget</Text>}
       {task.completedToday && <Text style={styles.doneTag}>{describeDone(task)}</Text>}
       <Pressable
         hitSlop={10}
@@ -583,7 +588,9 @@ const createStyles = (palette: Palette) =>
     borderColor: palette.highlightSoft,
   },
   taskRowDone: { backgroundColor: palette.doneSurface, borderColor: palette.doneBorder },
-  taskRowBlocked: { opacity: 0.45 },
+  // Covers both over-budget and not-due-today rows, which is why it isn't named
+  // after either one.
+  taskRowUnavailable: { opacity: 0.45 },
   taskCheck: {
     width: 24,
     height: 24,
